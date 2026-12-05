@@ -220,13 +220,16 @@ object Http:
       case Respond(status, contentType, body) =>
         val bytes = body.getBytes("UTF-8")
         head(status, contentType, s"Content-Length: ${bytes.length}\r\n")
-        out.write(bytes)
+        // not an empty array: Scala Native's socket write indexes its first byte (`Index 0 out of bounds for length 0`) —
+        // a `202` with no body (MCP's notifications/initialized) threw, the client got its status all the same
+        if bytes.nonEmpty then out.write(bytes)
         out.flush()
       case Open(status, contentType) =>
         head(status, contentType, "Cache-Control: no-cache\r\n")
         out.flush()
       case Send(chunk) =>
-        out.write(chunk.getBytes("UTF-8"))
+        val bytes = chunk.getBytes("UTF-8")
+        if bytes.nonEmpty then out.write(bytes)
         out.flush()
       case Close() => out.flush()))
 
