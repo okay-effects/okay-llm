@@ -71,7 +71,12 @@ object Gateway:
       // the model as the request named it (a backend of several answers by that one), else the backend's
       model <- ask.model.fold(Llm.name)(pure)
       _ <-
-        if !stream then Llm.complete(ask).flatMap(f =>
+        if !stream && OpenAi.choices(body) > 1 then
+          // `n` answers: all started at once, each reported
+          Llm.completeMany(ask, OpenAi.choices(body)).flatMap(fs =>
+            fs.foldLeft(unit[R])((p, f) => p.andThen(Log.info(report(f.timing))))
+              .andThen(Http.json(200, OpenAi.responseMany(id, model, created, fs))))
+        else if !stream then Llm.complete(ask).flatMap(f =>
           Log.info(report(f.timing)).andThen(Http.json(200, OpenAi.response(id, model, created, f))))
         else
           def delta(parts: Vector[Part]): Vector[String] = parts.map {

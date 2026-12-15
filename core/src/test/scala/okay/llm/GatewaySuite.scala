@@ -34,6 +34,17 @@ class GatewaySuite extends munit.FunSuite:
     assertEquals(j("choices").list.head("finish_reason").string, "stop")
     assertEquals(j("object").string, "chat.completion")
 
+  test("OpenAI: n answers to one prompt, one choice each, the prompt counted once"):
+    val one = Json.fromText(call("POST", "/v1/chat/completions", chat)._3)
+    val j = Json.fromText(call("POST", "/v1/chat/completions", chat.dropRight(1) + """, "n": 3}""")._3)
+    val choices = j("choices").list
+    assertEquals(choices.map(_("index").int), Vector(0, 1, 2))
+    assertEquals(choices.map(_("message")("content").string).distinct, Vector("The capital is Paris."))
+    assertEquals(j("usage")("prompt_tokens").int, one("usage")("prompt_tokens").int)
+    assertEquals(j("usage")("completion_tokens").int, 3 * one("usage")("completion_tokens").int)
+    // a stream takes no `n`: one answer, as before
+    assertEquals(call("POST", "/v1/chat/completions", chat.dropRight(1) + """, "n": 3, "stream": true}""")._1, 200)
+
   test("OpenAI: a stream, its deltas the answer, [DONE] last"):
     val (status, kind, body) = call("POST", "/v1/chat/completions",
       chat.dropRight(1) + """, "stream": true, "stream_options": {"include_usage": true}}""")

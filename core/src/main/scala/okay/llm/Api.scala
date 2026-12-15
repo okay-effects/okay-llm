@@ -123,6 +123,24 @@ object OpenAi:
       "total_tokens" -> jn(f.timing.promptTokens + f.timing.tokens),
       "prompt_tokens_details" -> Json.obj("cached_tokens" -> jn(f.timing.cachedTokens)))
 
+  /** how many answers a request asks (`n`, OpenAI's): 1 when it says nothing, at most 8 */
+  def choices(body: Json): Int = body.field("n").map(_.int).filter(_ > 1).map(math.min(_, 8)).getOrElse(1)
+
+  /** `n` answers to one prompt: one choice each, the usage the prompt once (its tokens are shared) and every answer's tokens */
+  def responseMany(id: String, model: String, created: Long, fs: Vector[Finished]): Json =
+    def message(f: Finished) =
+      Vector("role" -> js("assistant"), "content" -> js(f.reply.content)) ++
+        (if f.reply.reasoning.nonEmpty then Vector("reasoning_content" -> js(f.reply.reasoning)) else Vector.empty) ++
+        (if f.reply.toolCalls.nonEmpty then Vector("tool_calls" -> toolCalls(id, f.reply.toolCalls)) else Vector.empty)
+    val out = fs.map(_.timing.tokens).sum
+    val in = fs.headOption.map(_.timing.promptTokens).getOrElse(0)
+    Json.obj("id" -> js(s"chatcmpl-$id"), "object" -> js("chat.completion"), "created" -> jn(created),
+      "model" -> js(model),
+      "choices" -> Json.Arr(fs.zipWithIndex.map((f, i) => Json.obj("index" -> jn(i), "message" -> Json.obj(message(f)*),
+        "finish_reason" -> js(finishReason(f))))),
+      "usage" -> Json.obj("prompt_tokens" -> jn(in), "completion_tokens" -> jn(out), "total_tokens" -> jn(in + out),
+        "prompt_tokens_details" -> Json.obj("cached_tokens" -> jn(fs.headOption.map(_.timing.cachedTokens).getOrElse(0)))))
+
   def response(id: String, model: String, created: Long, f: Finished): Json =
     val message = Vector("role" -> js("assistant"), "content" -> js(f.reply.content)) ++
       (if f.reply.reasoning.nonEmpty then Vector("reasoning_content" -> js(f.reply.reasoning)) else Vector.empty) ++
