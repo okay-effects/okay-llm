@@ -138,3 +138,9 @@ class GatewaySuite extends munit.FunSuite:
   test("the model a request names, for a backend of several"):
     assertEquals(Anthropic.ask(Json.fromText("""{"model": "a/b", "messages": []}""")).model, Some("a/b"))
     assertEquals(OpenAi.ask(Json.fromText("""{"messages": []}""")).model, None)
+
+  test("the log line: a short answer by its time, a long one by its tokens a second"):
+    assertEquals(Gateway.report(Timing(536, 170000000L, 6, 17000000000L, 535)),
+      "536 in (535 cached), prefill 170 ms; 6 out, in 17.0 s")
+    assertEquals(Gateway.report(Timing(499, 189000000L, 1500, 71380000000L, 498)),
+      "499 in (498 cached), prefill 189 ms; 1500 out, 21.0 tok/s")
