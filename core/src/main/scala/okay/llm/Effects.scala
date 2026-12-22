@@ -76,6 +76,14 @@ final case class Timing(promptTokens: Int, prefillNanos: Long, tokens: Int, deco
   /** the prompt's tokens computed a second — not those a cache of prefixes gave */
   def prefillPerSecond: Double = (promptTokens - cachedTokens) / (prefillNanos / 1e9)
   def decodePerSecond: Double = if tokens <= 1 then 0 else (tokens - 1) / (decodeNanos / 1e9)
+  /** the shape before `prefillWorkNanos` (jars built against it construct a Timing so) */
+  def this(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int) =
+    this(promptTokens, prefillNanos, tokens, decodeNanos, cachedTokens, 0L)
+
+object Timing:
+  /** the shape before `prefillWorkNanos`, for jars built against it */
+  def apply(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int): Timing =
+    new Timing(promptTokens, prefillNanos, tokens, decodeNanos, cachedTokens, 0L)
 
 /** a generation done: its turn read, what it measured, whether the model ended it (else: the limit) */
 final case class Finished(reply: Reply, timing: Timing, byStop: Boolean)
