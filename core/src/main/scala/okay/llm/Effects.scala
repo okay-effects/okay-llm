@@ -66,8 +66,13 @@ object Ask:
 final case class Gen(id: Long)
 
 /** what a generation measured: the prompt's tokens and the time to the first new one (the prefill), the tokens made
- * and their time after the first (the decode); how many of the prompt's a cache of prefixes gave */
-final case class Timing(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int = 0):
+ * and their time after the first (the decode); how many of the prompt's a cache of prefixes gave; of the time to the
+ * first token, what the generation's own prompt work took (`prefillWorkNanos`, 0: not measured — the rest is waiting
+ * for other generations on the same machine) */
+final case class Timing(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int = 0,
+    prefillWorkNanos: Long = 0):
+  /** the time to the first token that was not this generation's own prompt work (0 when that is not measured) */
+  def waitNanos: Long = if prefillWorkNanos <= 0 then 0 else math.max(0L, prefillNanos - prefillWorkNanos)
   /** the prompt's tokens computed a second — not those a cache of prefixes gave */
   def prefillPerSecond: Double = (promptTokens - cachedTokens) / (prefillNanos / 1e9)
   def decodePerSecond: Double = if tokens <= 1 then 0 else (tokens - 1) / (decodeNanos / 1e9)

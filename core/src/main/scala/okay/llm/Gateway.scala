@@ -38,10 +38,13 @@ object Gateway:
     yield ()
 
   /** a generation's line in the log: the prompt (and how much of it a cache gave), the answer, the speeds — a short
-   * answer (under 8 tokens) by its time: 5 tokens over 17 s in a batch read as "0.3 tok/s" beside answers at 15–21 */
+   * answer (under 8 tokens) by its time: 5 tokens over 17 s in a batch read as "0.3 tok/s" beside answers at 15–21.
+   * When the backend measured its own prompt work and the rest (waiting) is a second or more, the work is said
+   * after the prefill: "prefill 3206732 ms (work 198116 ms)" — a crowded gateway, not a slow one */
   private[llm] def report(t: Timing): String =
     val cached = if t.cachedTokens > 0 then s" (${t.cachedTokens} cached)" else ""
-    f"${t.promptTokens} in$cached, prefill ${t.prefillNanos / 1e6}%.0f ms; ${t.tokens} out, " +
+    val work = if t.waitNanos >= 1_000_000_000L then f" (work ${t.prefillWorkNanos / 1e6}%.0f ms)" else ""
+    f"${t.promptTokens} in$cached, prefill ${t.prefillNanos / 1e6}%.0f ms$work; ${t.tokens} out, " +
       (if t.tokens < 8 then f"in ${t.decodeNanos / 1e9}%.1f s" else f"${t.decodePerSecond}%.1f tok/s")
 
   private def ident[R[_]: Has[Clock] : Has[Fresh]]: (String, Long) ! R =

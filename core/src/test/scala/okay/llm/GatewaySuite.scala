@@ -144,3 +144,9 @@ class GatewaySuite extends munit.FunSuite:
       "536 in (535 cached), prefill 170 ms; 6 out, in 17.0 s")
     assertEquals(Gateway.report(Timing(499, 189000000L, 1500, 71380000000L, 498)),
       "499 in (498 cached), prefill 189 ms; 1500 out, 21.0 tok/s")
+    // a crowded gateway: most of the time to the first token was waiting, the prompt's own work said apart
+    assertEquals(Gateway.report(Timing(17013, 3206732000000L, 69, 4600000000L, 0, 198116000000L)),
+      "17013 in, prefill 3206732 ms (work 198116 ms); 69 out, 14.8 tok/s")
+    // waiting under a second is not worth a word
+    assertEquals(Gateway.report(Timing(536, 170000000L, 6, 17000000000L, 535, 100000000L)),
+      "536 in (535 cached), prefill 170 ms; 6 out, in 17.0 s")
