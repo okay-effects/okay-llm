@@ -11,6 +11,11 @@ import java.net.{InetAddress, ServerSocket}
  * for a long one to end */
 object Server:
   def run(port: Int, host: String = "127.0.0.1")(serve: (Request, OutputStream) => Unit): Unit =
+    watched(port, host)((req, out, _) => serve(req, out))
+
+  /** `run`, told when a client leaves before its answer: a long one is work for nobody, and a write that fails tells of
+   * it late, or never when nothing is written until the end */
+  def watched(port: Int, host: String = "127.0.0.1")(serve: (Request, OutputStream, Leaving) => Unit): Unit =
     // the address reused: a server restarted at once binds the port its predecessor's closed sockets still hold
     val server = ServerSocket()
     server.setReuseAddress(true)
@@ -22,12 +27,15 @@ object Server:
       t.setDaemon(true)
       t.start()
 
-  private def connection(socket: java.net.Socket, serve: (Request, OutputStream) => Unit): Unit =
+  private def connection(socket: java.net.Socket, serve: (Request, OutputStream, Leaving) => Unit): Unit =
+    var leaving = Option.empty[Leaving]
     try
       val in = BufferedInputStream(socket.getInputStream)
       val out = socket.getOutputStream
       read(in).foreach { req =>
-        try serve(req, out)
+        val l = Leaving(socket, in)
+        leaving = Some(l)
+        try serve(req, out, l)
         catch case e: Throwable =>
           System.err.println(s"${req.method} ${req.path}: $e")
           // where it was thrown: the first frames (an `ArrayIndexOutOfBoundsException` alone says nothing)
@@ -38,7 +46,44 @@ object Server:
           catch case _: java.io.IOException => ()
       }
     catch case e: java.io.IOException => System.err.println(s"connection: $e")
-    finally socket.close()
+    finally
+      leaving.foreach(_.end())
+      socket.close()
+
+  /** A CLIENT WATCHED while it is served. It has nothing more to send (each answer closes its connection), so the end of
+   * its stream is its leaving: a client that shuts down its sending half and still reads is taken for gone too */
+  final class Leaving private[Server] (socket: java.net.Socket, in: InputStream):
+    @volatile private var over = false
+    private var watch = Option.empty[Thread]
+
+    /** `f` once, on a thread of its own, if the client leaves while it is served */
+    def onGone(f: () => Unit): Unit = if watch.isEmpty then
+      socket.setSoTimeout(Leaving.look)
+      val t = Thread(() => if gone() && !over then f(), "http-leaving")
+      t.setDaemon(true)
+      watch = Some(t)
+      t.start()
+
+    @annotation.tailrec private def gone(): Boolean =
+      val c = if over then 0 else
+        try in.read()
+        catch
+          case _: java.net.SocketTimeoutException => -2
+          case _: java.io.IOException => -1
+      if c == -2 then gone() else c == -1
+
+    /** the answer is out: the client is told so at once, and nothing reads the socket when it is closed (its number may
+     * be another connection's then) */
+    private[Server] def end(): Unit =
+      over = true
+      watch.foreach { t =>
+        try { socket.shutdownOutput(); socket.shutdownInput() } catch case _: java.io.IOException => ()
+        t.join()
+      }
+
+  private object Leaving:
+    /** a read of the watched socket waits this long at most (ms), then looks whether the answer is out */
+    val look = 500
 
   /** a request: its line, headers, and body — by Content-Length, or chunked */
   def read(in: InputStream): Option[Request] =
