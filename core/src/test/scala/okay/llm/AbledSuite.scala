@@ -90,12 +90,28 @@ class AbledSuite extends munit.FunSuite:
     assertEquals(m.asked(1).messages.last("content").string, "solve failed: no room")
     val endless = Script(calls("solve"))
     val got = openAi(Abled(endless, Vector(solve), most = 2))
+    // asked, the call, the call again; then without tools
     assertEquals((ran.size, endless.asked.size), (1, 4), "the same call is answered once")
+    assertEquals(endless.asked.map(_.tools.size), Vector(1, 1, 1, 0))
     var slow = 0
     val long = Script(calls("solve"))
     val _ = openAi(Abled(long, Vector(Own(spec("solve"), _ => { slow += 1; Thread.sleep(5); "?" })), seconds = 0))
-    assertEquals((slow, long.asked.size), (1, 3), "no time left for another call")
+    assertEquals((slow, long.asked.size), (1, 4), "no time left for another call; then without tools")
     assertEquals(got("message").field("tool_calls"), None)
+
+  test("a turn is never empty: calls to the end, and it is asked once more without the tools"):
+    val m = Script(calls("solve"), calls("solve"), calls("solve"), "Here it is.")
+    val got = openAi(Abled(m, Vector(solve)), s""","tools":[${spec("read").render}]""")
+    assertEquals(got("message")("content").string, "Here it is.")
+    assertEquals(m.asked.map(_.tools.map(_("function")("name").string)),
+      Vector.fill(3)(Vector("read", "solve")) :+ Vector("read"))
+    val again = m.asked(2).messages.last("content").string
+    assert(again.startsWith("42, proved\nThis very call"), again)
+    val silent = Script(calls("solve"), "", "42.")
+    assertEquals(openAi(Abled(silent, Vector(solve)))("message")("content").string, "42.")
+    val nothing = Script("")
+    val _ = openAi(Abled(nothing, Vector(solve)))
+    assertEquals(nothing.asked.size, 1, "a model that said nothing and called nothing is not asked again")
 
   test("thinking: the first round's is shown as thinking, a later round's does not leak into the text"):
     val m = Script("hm</think>" + calls("solve"), "now I know</think>It is 42.")

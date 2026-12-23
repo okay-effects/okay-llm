@@ -17,8 +17,9 @@ final case class Own(spec: Json, answer: Json => String):
  *
  * A request with a system message and no tools (an agent's title or summary) or with a format of its own is left as
  * it came. At most `most` rounds of calls a turn, and `seconds` of answering them: then the model is told to finish with
- * what it has. The same call made again has the same answer (a model asked nothing made one up and called `solve` on it
- * for ten minutes, a minute a call).
+ * what it has. The same call made again has the same answer and ends the calls (a model asked nothing made one up and
+ * called `solve` on it for ten minutes, a minute a call). A turn that would end with nothing said is begun once more
+ * without the tools: a model went on calling until it could not, and its reader got an empty answer.
  */
 final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.First = _ => Abled.First.Pass,
     most: Int = 6, seconds: Int = 120) extends Llm.Backend:
@@ -60,6 +61,7 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
     private val held = new StringBuilder
     /** a later round's thinking is not shown: the client's reader is past the turn's `</think>` */
     private var hidden = false
+    private var unarmed = false
 
     def next(): Option[String] =
       var out = ""
@@ -88,11 +90,21 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
       val (mine, theirs) = reply.toolCalls.partition(c => offered.contains(c.name))
       spent :+= gen.timing
       if mine.isEmpty || round > most then
-        over = true
-        said :+= reply.copy(toolCalls = theirs)
         val rest = if hidden then reply.content else if mine.isEmpty then held.toString else ""
         held.clear()
-        rest
+        if round > 0 && !unarmed && theirs.isEmpty && (shown.toString + rest).isBlank then
+          unarmed = true
+          said :+= reply.copy(toolCalls = Vector.empty)
+          gen.close()
+          val asked = if mine.isEmpty then ask else Abled.told(ask, "", mine, mine.map(_ => Enough))
+          ask = asked.copy(tools = asked.tools.filterNot(t => own.exists(_.spec == t)))
+          hidden = ask.thinking
+          gen = inner.start(ask)
+          ""
+        else
+          over = true
+          said :+= reply.copy(toolCalls = theirs)
+          rest
       else
         // the client's calls made beside ours wait: the model makes them again once it has read our answers
         said :+= reply.copy(toolCalls = Vector.empty)
@@ -101,10 +113,16 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
         gen.close()
         val answers = mine.map { c =>
           if answering > seconds * 1_000_000_000L then round = most + 1
-          if round > most then Enough else answered.getOrElseUpdate((c.name, c.arguments), {
+          val key = (c.name, c.arguments)
+          if round > most then Enough
+          else if answered.contains(key) then { round = most + 1; s"${answered(key)}\n$Again $Enough" }
+          else
             val from = System.nanoTime()
-            try offered(c.name).answer(c.arguments) catch case e: Exception => s"${c.name} failed: ${e.getMessage}"
-            finally answering += System.nanoTime() - from })
+            val a = try offered(c.name).answer(c.arguments)
+              catch case e: Exception => s"${c.name} failed: ${e.getMessage}"
+            answering += System.nanoTime() - from
+            answered(key) = a
+            a
         }
         ask = Abled.told(ask, reply.content, mine, answers)
         held.clear()
@@ -127,6 +145,7 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
 
   private val Call = "<tool_call>"
   private val Close = "</think>"
+  private val Again = "This very call was made before and has the same answer."
   private val Enough = "No more calls in this turn. Answer with what you have, and say what is missing."
   /** how long an end of `s` may begin a call */
   private def tail(s: StringBuilder): Int =
