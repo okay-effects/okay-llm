@@ -1,0 +1,118 @@
+package okay.llm
+
+import okay.effects.json.Json
+
+/** A TOOL OF THE MODEL'S OWN, not of the client: `spec` as a chat template takes it (`{"type": "function", …}`), and
+ * what answers a call, in the words the model reads next. Its failure is an answer too, never an exception */
+final case class Own(spec: Json, answer: Json => String):
+  def name: String = spec("function")("name").string
+
+/**
+ * A MODEL WITH ABILITIES (okay-weft specs/abilities.md): a backend whose model may call tools the client neither gave
+ * nor sees. A call of one is answered here and the generation goes on, so to every client, of either API, it is one
+ * turn of one model. The client's own tools pass through as before.
+ *
+ * A request with a system message and no tools (an agent's title or summary) or with a format of its own is left as
+ * it came. At most `most` rounds of calls a turn: then the model is told to finish with what it has.
+ */
+final class Abled(inner: Llm.Backend, own: Vector[Own], most: Int = 6) extends Llm.Backend:
+
+  def name: String = inner.name
+  override def models: Vector[String] = inner.models
+  def count(ask: Ask): Int = inner.count(equipped(ask))
+  def start(ask: Ask): Llm.Generation = if takes(ask) then Turn(equipped(ask)) else inner.start(ask)
+
+  private def takes(ask: Ask): Boolean =
+    own.nonEmpty && ask.format.isEmpty &&
+      (ask.tools.nonEmpty || !ask.messages.exists(_("role") == Json.Str("system")))
+
+  /** the model's own tools last: what a client's requests share from the start stays shared. A client's tool of the
+   * same name wins */
+  private def equipped(ask: Ask): Ask =
+    if !takes(ask) then ask
+    else
+      val theirs = ask.tools.flatMap(t => t.field("function").flatMap(_.field("name"))).map(_.string).toSet
+      ask.copy(tools = ask.tools ++ own.filterNot(o => theirs(o.name)).map(_.spec))
+
+  private final class Turn(first: Ask) extends Llm.Generation:
+    private val offered = own.filter(o => first.tools.contains(o.spec)).map(o => o.name -> o).toMap
+    private var ask = first
+    private var gen = inner.start(first)
+    private var round = 0
+    private var over = false
+    private var said = Vector.empty[Reply]
+    private var spent = Vector.empty[Timing]
+    private val shown = new StringBuilder
+    /** text not shown yet: a tool call, or what may begin one */
+    private val held = new StringBuilder
+    /** a later round's thinking is not shown: the client's reader is past the turn's `</think>` */
+    private var hidden = false
+
+    def next(): Option[String] =
+      var out = ""
+      while out.isEmpty && !over do
+        gen.next() match
+          case Some(piece) => held.append(piece); out = open()
+          case None => out = ended()
+      if out.isEmpty then None else { shown.append(out); Some(out) }
+
+    /** what of the held text can be shown */
+    private def open(): String =
+      if hidden then
+        val at = held.indexOf(Close)
+        if at < 0 then return ""
+        held.delete(0, at + Close.length)
+        hidden = false
+      val at = held.indexOf(Call)
+      val upTo = if at >= 0 then at else held.length - tail(held)
+      val s = held.substring(0, upTo)
+      held.delete(0, upTo)
+      s
+
+    /** a round over: its calls of the model's own tools answered and the next round begun, or the turn done */
+    private def ended(): String =
+      val reply = gen.reply(ask.thinking, ask.tools)
+      val (mine, theirs) = reply.toolCalls.partition(c => offered.contains(c.name))
+      spent :+= gen.timing
+      if mine.isEmpty || round > most then
+        over = true
+        said :+= reply.copy(toolCalls = theirs)
+        val rest = if hidden then reply.content else if mine.isEmpty then held.toString else ""
+        held.clear()
+        rest
+      else
+        // the client's calls made beside ours wait: the model makes them again once it has read our answers
+        said :+= reply.copy(toolCalls = Vector.empty)
+        round += 1
+        val answers = mine.map(c => if round > most then Enough else
+          try offered(c.name).answer(c.arguments) catch case e: Exception => s"${c.name} failed: ${e.getMessage}")
+        gen.close()
+        ask = ask.copy(messages = (ask.messages :+ Json.obj("role" -> Json.Str("assistant"),
+          "content" -> Json.Str(reply.content), "tool_calls" -> Json.Arr(mine.map(c => Json.obj(
+            "type" -> Json.Str("function"),
+            "function" -> Json.obj("name" -> Json.Str(c.name), "arguments" -> c.arguments)))))) ++
+          answers.map(a => Json.obj("role" -> Json.Str("tool"), "content" -> Json.Str(a))))
+        held.clear()
+        hidden = ask.thinking
+        gen = inner.start(ask)
+        if reply.content.isEmpty then "" else "\n\n"
+
+    def text: String = shown.toString
+    def byStop: Boolean = gen.byStop
+    def close(): Unit = gen.close()
+    /** the prompt of the first round, the work of all */
+    def timing: Timing =
+      val all = if over then spent else spent :+ gen.timing
+      Timing(all.head.promptTokens, all.map(_.prefillNanos).sum, all.map(_.tokens).sum, all.map(_.decodeNanos).sum,
+        all.head.cachedTokens)
+    override def reply(thinking: Boolean, tools: Seq[Json]): Reply =
+      def joined(f: Reply => String) = said.map(f).filter(_.nonEmpty).mkString("\n\n")
+      if over then Reply(joined(_.reasoning), joined(_.content), said.last.toolCalls)
+      else Reply.parse(text, thinking, tools)
+
+  private val Call = "<tool_call>"
+  private val Close = "</think>"
+  private val Enough = "No more calls in this turn. Answer with what you have, and say what is missing."
+  /** how long an end of `s` may begin a call */
+  private def tail(s: StringBuilder): Int =
+    (math.min(Call.length - 1, s.length) to 1 by -1).find(n => s.endsWith(Call.substring(0, n))).getOrElse(0)

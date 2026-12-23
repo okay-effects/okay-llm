@@ -1,0 +1,104 @@
+package okay.llm
+
+import okay.effects.json.Json
+import okay.scala3.*
+import okay.scala3.std.*
+
+/** a model with abilities, without a model: a scripted one, seen through both of the gateway's APIs */
+class AbledSuite extends munit.FunSuite:
+  type Gw[X] = (Llm + Http + Clock + Fresh + Log)[X]
+
+  /** answers in turn, a few characters a piece (a tag is cut anywhere); keeps what it was asked */
+  private final class Script(answers: String*) extends Llm.Backend:
+    var asked = Vector.empty[Ask]
+    def name = "script"
+    def count(ask: Ask) = 1
+    def start(ask: Ask) =
+      val answer = answers(math.min(asked.size, answers.size - 1))
+      asked :+= ask
+      new Llm.Generation:
+        private val left = answer.grouped(3)
+        def next() = left.nextOption()
+        def text = answer
+        def timing = Timing(10, 1, 5, 1)
+        def byStop = true
+        def close() = ()
+
+  private def spec(name: String) = Json.fromText(
+    s"""{"type":"function","function":{"name":"$name","parameters":{"type":"object","properties":{}}}}""")
+  private var ran = Vector.empty[Json]
+  private val solve = Own(spec("solve"), a => { ran :+= a; "42, proved" })
+  private def calls(name: String) = s"<tool_call>\n{\"name\": \"$name\", \"arguments\": {\"task\": \"6*7\"}}\n</tool_call>"
+
+  private def post(path: String, model: Llm.Backend, body: String): String =
+    val (_, (_, ((_, _, got), _))) = run(Log.collect()(Fresh.from(0)(Clock.virtual(1L)(Http.collect(
+      Llm.on(model)(Gateway.route[Gw](Request("POST", path, Map.empty, body))))))))
+    got
+  private def openAi(model: Llm.Backend, more: String = "") = Json.fromText(post("/v1/chat/completions", model,
+    s"""{"messages":[{"role":"user","content":"6*7?"}]$more}"""))("choices").list.head
+
+  override def beforeEach(c: BeforeEach): Unit = ran = Vector.empty
+
+  test("the model's own call is answered inside the turn; the client sees one answer and no call"):
+    val m = Script("Let me see. " + calls("solve"), "It is 42.")
+    val got = openAi(Abled(m, Vector(solve)))
+    assertEquals(got("message")("content").string, "Let me see.\n\nIt is 42.")
+    assertEquals(got("message").field("tool_calls"), None)
+    assertEquals(got("finish_reason").string, "stop")
+    assertEquals(ran.map(_("task").string), Vector("6*7"))
+    assertEquals(m.asked(1).messages.map(_("role").string), Vector("user", "assistant", "tool"))
+    assertEquals(m.asked(1).messages.last("content").string, "42, proved")
+
+  test("a stream of either API carries the same text and never the call"):
+    for path <- Seq("/v1/chat/completions", "/v1/messages") do
+      val got = post(path, Abled(Script("Let me see. " + calls("solve"), "It is 42."), Vector(solve)),
+        """{"stream":true,"max_tokens":99,"messages":[{"role":"user","content":"6*7?"}]}""")
+      val text = got.linesIterator.filter(l => l.startsWith("data: {")).map(l => Json.fromText(l.drop(6))).flatMap(j =>
+        j.field("choices").flatMap(_.list.headOption).flatMap(_("delta").field("content"))
+          .orElse(j.field("delta").flatMap(_.field("text")))).map(_.string).mkString
+      assertEquals(text.replaceAll("\\s+", " ").trim, "Let me see. It is 42.", path)
+      assert(!got.contains("solve"), path)
+
+  test("the client's tools stay the client's, before an ability and after it"):
+    val tools = s""","tools":[${spec("read").render}]"""
+    val direct = openAi(Abled(Script(calls("read")), Vector(solve)), tools)
+    assertEquals(direct("message")("tool_calls").list.head("function")("name").string, "read")
+    assertEquals(ran, Vector.empty)
+    val m = Script(calls("solve"), calls("read"))
+    val after = openAi(Abled(m, Vector(solve)), tools)
+    assertEquals(after("message")("tool_calls").list.map(_("function")("name").string), Vector("read"))
+    assertEquals(after("finish_reason").string, "tool_calls")
+    assertEquals(m.asked.head.tools.map(_("function")("name").string), Vector("read", "solve"))
+
+  test("called beside a client's tool, the ability goes first and the client's call is made again"):
+    val got = openAi(Abled(Script(calls("solve") + calls("read"), calls("read")), Vector(solve)),
+      s""","tools":[${spec("read").render}]""")
+    assertEquals(ran.size, 1)
+    assertEquals(got("message")("tool_calls").list.size, 1)
+
+  test("a side request and a request with a format are left as they came"):
+    val m = Script("A title")
+    Abled(m, Vector(solve)).start(Ask(Vector(
+      Json.obj("role" -> Json.Str("system"), "content" -> Json.Str("Write a title")))))
+    Abled(m, Vector(solve)).start(Programs.user("x").copy(format = Some(Json.obj())))
+    assertEquals(m.asked.map(_.tools), Vector(Vector.empty, Vector.empty))
+
+  test("a failure is told to the model; calls without end are stopped"):
+    val m = Script(calls("solve"), "I could not.")
+    assertEquals(openAi(Abled(m, Vector(Own(spec("solve"), _ => sys.error("no room")))))("message")("content").string,
+      "I could not.")
+    assertEquals(m.asked(1).messages.last("content").string, "solve failed: no room")
+    val endless = Script(calls("solve"))
+    val got = openAi(Abled(endless, Vector(solve), most = 2))
+    assertEquals((ran.size, endless.asked.size), (2, 4))
+    assertEquals(got("message").field("tool_calls"), None)
+
+  test("thinking: the first round's is shown as thinking, a later round's does not leak into the text"):
+    val m = Script("hm</think>" + calls("solve"), "now I know</think>It is 42.")
+    val got = post("/v1/chat/completions", Abled(m, Vector(solve)), """{"stream":true,"reasoning_effort":"low",
+      "messages":[{"role":"user","content":"6*7?"}]}""")
+    assert(!got.contains("now I know"), got)
+    val parts = got.linesIterator.filter(_.startsWith("data: {")).map(l => Json.fromText(l.drop(6)))
+      .flatMap(_("choices").list.headOption).map(_("delta")).toVector
+    assertEquals(parts.flatMap(_.field("content")).map(_.string).mkString, "It is 42.")
+    assertEquals(parts.flatMap(_.field("reasoning_content")).map(_.string).mkString, "hm")
