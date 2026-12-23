@@ -12,15 +12,24 @@ final case class Own(spec: Json, answer: Json => String):
  * nor sees. A call of one is answered here and the generation goes on, so to every client, of either API, it is one
  * turn of one model. The client's own tools pass through as before.
  *
+ * `before` looks at a user's message before the model does: it may answer it, or have an ability's answer put before
+ * the model as if the model had called it. So a model that calls no tools has its abilities too.
+ *
  * A request with a system message and no tools (an agent's title or summary) or with a format of its own is left as
  * it came. At most `most` rounds of calls a turn: then the model is told to finish with what it has.
  */
-final class Abled(inner: Llm.Backend, own: Vector[Own], most: Int = 6) extends Llm.Backend:
+final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.First = _ => Abled.First.Pass,
+    most: Int = 6) extends Llm.Backend:
 
   def name: String = inner.name
   override def models: Vector[String] = inner.models
   def count(ask: Ask): Int = inner.count(equipped(ask))
-  def start(ask: Ask): Llm.Generation = if takes(ask) then Turn(equipped(ask)) else inner.start(ask)
+  def start(ask: Ask): Llm.Generation =
+    if !takes(ask) then inner.start(ask)
+    else (if Abled.asked(ask).isEmpty then Abled.First.Pass else before(ask)) match
+      case Abled.First.Pass => Turn(equipped(ask))
+      case Abled.First.Said(text) => Abled.said(text)
+      case Abled.First.Told(call, answer) => Turn(equipped(Abled.told(ask, "", Vector(call), Vector(answer))))
 
   private def takes(ask: Ask): Boolean =
     own.nonEmpty && ask.format.isEmpty &&
@@ -84,14 +93,11 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], most: Int = 6) extends L
         // the client's calls made beside ours wait: the model makes them again once it has read our answers
         said :+= reply.copy(toolCalls = Vector.empty)
         round += 1
+        // closed first: an ability may ask this very model, which must be free for it
+        gen.close()
         val answers = mine.map(c => if round > most then Enough else
           try offered(c.name).answer(c.arguments) catch case e: Exception => s"${c.name} failed: ${e.getMessage}")
-        gen.close()
-        ask = ask.copy(messages = (ask.messages :+ Json.obj("role" -> Json.Str("assistant"),
-          "content" -> Json.Str(reply.content), "tool_calls" -> Json.Arr(mine.map(c => Json.obj(
-            "type" -> Json.Str("function"),
-            "function" -> Json.obj("name" -> Json.Str(c.name), "arguments" -> c.arguments)))))) ++
-          answers.map(a => Json.obj("role" -> Json.Str("tool"), "content" -> Json.Str(a))))
+        ask = Abled.told(ask, reply.content, mine, answers)
         held.clear()
         hidden = ask.thinking
         gen = inner.start(ask)
@@ -116,3 +122,36 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], most: Int = 6) extends L
   /** how long an end of `s` may begin a call */
   private def tail(s: StringBuilder): Int =
     (math.min(Call.length - 1, s.length) to 1 by -1).find(n => s.endsWith(Call.substring(0, n))).getOrElse(0)
+
+object Abled:
+  /** what `before` makes of a user's message */
+  enum First:
+    /** nothing: the model answers */
+    case Pass
+    /** the turn's whole answer: the model is not asked */
+    case Said(text: String)
+    /** a call as if the model had made it, and its answer: the model goes on from there */
+    case Told(call: ToolCall, answer: String)
+
+  /** THE USER'S WORDS, when the turn is the user's: after the last assistant's message there is no tool's result. The
+   * client's own additions (Claude Code's `<system-reminder>`, a system message after the user's) are not the words */
+  def asked(ask: Ask): Option[String] =
+    val last = ask.messages.drop(ask.messages.lastIndexWhere(_("role") == Json.Str("assistant")) + 1)
+    if last.exists(_("role") == Json.Str("tool")) then None
+    else last.filter(_("role") == Json.Str("user")).map(_("content")).collect { case Json.Str(s) =>
+      s.replaceAll("(?s)<system-reminder>.*?</system-reminder>", "").trim }.find(_.nonEmpty)
+
+  private def told(ask: Ask, content: String, calls: Vector[ToolCall], answers: Vector[String]): Ask =
+    ask.copy(messages = (ask.messages :+ Json.obj("role" -> Json.Str("assistant"), "content" -> Json.Str(content),
+      "tool_calls" -> Json.Arr(calls.map(c => Json.obj("type" -> Json.Str("function"),
+        "function" -> Json.obj("name" -> Json.Str(c.name), "arguments" -> c.arguments)))))) ++
+      answers.map(a => Json.obj("role" -> Json.Str("tool"), "content" -> Json.Str(a))))
+
+  private def said(answer: String): Llm.Generation = new Llm.Generation:
+    private var left = Option(answer)
+    def next() = { val piece = left; left = None; piece }
+    def text = answer
+    def timing = Timing(0, 1, 0, 1)
+    def byStop = true
+    def close() = ()
+    override def reply(thinking: Boolean, tools: Seq[Json]) = Reply("", answer, Vector.empty)

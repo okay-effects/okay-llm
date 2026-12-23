@@ -102,3 +102,24 @@ class AbledSuite extends munit.FunSuite:
       .flatMap(_("choices").list.headOption).map(_("delta")).toVector
     assertEquals(parts.flatMap(_.field("content")).map(_.string).mkString, "It is 42.")
     assertEquals(parts.flatMap(_.field("reasoning_content")).map(_.string).mkString, "hm")
+
+  test("before the model: a message answered without it, or told to it as its own call"):
+    val m = Script("As computed: 42.")
+    val said = Abled(m, Vector(solve), _ => Abled.First.Said("ANSWER: 42"))
+    assertEquals(openAi(said)("message")("content").string, "ANSWER: 42")
+    val stream = post("/v1/messages", said, """{"stream":true,"max_tokens":9,"thinking":{"type":"enabled"},
+      "messages":[{"role":"user","content":"6*7?"}]}""")
+    assert(stream.contains("ANSWER: 42"), stream)
+    assertEquals(m.asked, Vector.empty)
+    val told = Abled(m, Vector(solve), a => Abled.First.Told(ToolCall("solve", Json.obj()), "42"))
+    assertEquals(openAi(told)("message")("content").string, "As computed: 42.")
+    assertEquals(m.asked.head.messages.map(_("role").string), Vector("user", "assistant", "tool"))
+
+  test("the user's words: not a tool's result, not what a client adds"):
+    def of(messages: (String, String)*) = Abled.asked(Ask(messages.toVector.map((r, c) =>
+      Json.obj("role" -> Json.Str(r), "content" -> Json.Str(c)))))
+    assertEquals(of("system" -> "s", "user" -> "a", "assistant" -> "b", "user" -> "c"), Some("c"))
+    assertEquals(of("user" -> "a", "assistant" -> "", "tool" -> "r"), None)
+    assertEquals(of("user" -> "a", "assistant" -> "", "tool" -> "r", "user" -> "<system-reminder>x</system-reminder>"),
+      None)
+    assertEquals(of("user" -> "<system-reminder>x\ny</system-reminder>", "user" -> "6*7?", "user" -> "env"), Some("6*7?"))
