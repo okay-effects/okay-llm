@@ -90,7 +90,11 @@ class AbledSuite extends munit.FunSuite:
     assertEquals(m.asked(1).messages.last("content").string, "solve failed: no room")
     val endless = Script(calls("solve"))
     val got = openAi(Abled(endless, Vector(solve), most = 2))
-    assertEquals((ran.size, endless.asked.size), (2, 4))
+    assertEquals((ran.size, endless.asked.size), (1, 4), "the same call is answered once")
+    var slow = 0
+    val long = Script(calls("solve"))
+    val _ = openAi(Abled(long, Vector(Own(spec("solve"), _ => { slow += 1; Thread.sleep(5); "?" })), seconds = 0))
+    assertEquals((slow, long.asked.size), (1, 3), "no time left for another call")
     assertEquals(got("message").field("tool_calls"), None)
 
   test("thinking: the first round's is shown as thinking, a later round's does not leak into the text"):

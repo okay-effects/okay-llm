@@ -16,10 +16,12 @@ final case class Own(spec: Json, answer: Json => String):
  * the model as if the model had called it. So a model that calls no tools has its abilities too.
  *
  * A request with a system message and no tools (an agent's title or summary) or with a format of its own is left as
- * it came. At most `most` rounds of calls a turn: then the model is told to finish with what it has.
+ * it came. At most `most` rounds of calls a turn, and `seconds` of answering them: then the model is told to finish with
+ * what it has. The same call made again has the same answer (a model asked nothing made one up and called `solve` on it
+ * for ten minutes, a minute a call).
  */
 final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.First = _ => Abled.First.Pass,
-    most: Int = 6) extends Llm.Backend:
+    most: Int = 6, seconds: Int = 120) extends Llm.Backend:
 
   def name: String = inner.name
   override def models: Vector[String] = inner.models
@@ -48,6 +50,8 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
     private var ask = first
     private var gen = inner.start(first)
     private var round = 0
+    private var answering = 0L
+    private val answered = scala.collection.mutable.Map.empty[(String, Json), String]
     private var over = false
     private var said = Vector.empty[Reply]
     private var spent = Vector.empty[Timing]
@@ -95,8 +99,13 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
         round += 1
         // closed first: an ability may ask this very model, which must be free for it
         gen.close()
-        val answers = mine.map(c => if round > most then Enough else
-          try offered(c.name).answer(c.arguments) catch case e: Exception => s"${c.name} failed: ${e.getMessage}")
+        val answers = mine.map { c =>
+          if answering > seconds * 1_000_000_000L then round = most + 1
+          if round > most then Enough else answered.getOrElseUpdate((c.name, c.arguments), {
+            val from = System.nanoTime()
+            try offered(c.name).answer(c.arguments) catch case e: Exception => s"${c.name} failed: ${e.getMessage}"
+            finally answering += System.nanoTime() - from })
+        }
         ask = Abled.told(ask, reply.content, mine, answers)
         held.clear()
         hidden = ask.thinking
