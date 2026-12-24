@@ -139,6 +139,15 @@ class GatewaySuite extends munit.FunSuite:
     assertEquals(Anthropic.ask(Json.fromText("""{"model": "a/b", "messages": []}""")).model, Some("a/b"))
     assertEquals(OpenAi.ask(Json.fromText("""{"messages": []}""")).model, None)
 
+  test("the log has what was asked for, not the polls of whoever watches"):
+    def lines(method: String, path: String): Seq[String] =
+      run(Log.collect()(Fresh.from(0)(Clock.virtual(1L)(Http.collect(
+        Llm.fake(_ => "")(Gateway.route[Gw](Request(method, path, Map.empty, ""))))))))._1.map(_.toString)
+    assertEquals(lines("GET", "/health"), Nil)
+    assertEquals(lines("GET", "/v1/models"), Nil)
+    assert(lines("GET", "/v1/nothing").exists(_.contains("GET /v1/nothing")))
+    assert(lines("POST", "/v1/messages").exists(_.contains("POST /v1/messages")))
+
   test("the log line: a short answer by its time, a long one by its tokens a second"):
     assertEquals(Gateway.report(Timing(536, 170000000L, 6, 17000000000L, 535)),
       "536 in (535 cached), prefill 170 ms; 6 out, in 17.0 s")

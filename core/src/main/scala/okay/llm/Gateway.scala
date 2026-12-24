@@ -20,7 +20,7 @@ object Gateway:
       Http.json(400, Json.obj("error" -> Json.obj("type" -> s("invalid_request_error"), "message" -> s(message))))
     val path = req.path.takeWhile(_ != '?')
     for
-      _ <- Log.info(s"${req.method} $path")
+      _ <- if polled(req.method, path) then unit[R] else Log.info(s"${req.method} $path")
       _ <- (req.method, path) match
         case ("GET", "/" | "/health") => Http.json(200, Json.obj("status" -> s("ok")))
         case ("GET", "/v1/models") =>
@@ -36,6 +36,10 @@ object Gateway:
             Llm.count(Anthropic.ask(b)).flatMap(t => Http.json(200, Json.obj("input_tokens" -> n(t)))))
         case _ => Http.json(404, Json.obj("error" -> Json.obj("type" -> s("not_found"), "message" -> s(path))))
     yield ()
+
+  /** asked every few seconds by whoever watches the gateway: not logged (they were 87% of a log of 3M lines) */
+  private[llm] def polled(method: String, path: String): Boolean =
+    method == "GET" && Set("/", "/health", "/v1/models")(path)
 
   /** a generation's line in the log: the prompt (and how much of it a cache gave), the answer, the speeds — a short
    * answer (under 8 tokens) by its time: 5 tokens over 17 s in a batch read as "0.3 tok/s" beside answers at 15–21.
