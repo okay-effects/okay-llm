@@ -143,3 +143,6 @@ class AbledSuite extends munit.FunSuite:
     assertEquals(of("user" -> "a", "assistant" -> "", "tool" -> "r", "user" -> "<system-reminder>x</system-reminder>"),
       None)
     assertEquals(of("user" -> "<system-reminder>x\ny</system-reminder>", "user" -> "6*7?", "user" -> "env"), Some("6*7?"))
+    // codex: its environment as a message of its own before the question
+    assertEquals(of("user" -> "<environment_context>\n  <cwd>/x</cwd>\n</environment_context>", "user" -> "6*7?"),
+      Some("6*7?"))

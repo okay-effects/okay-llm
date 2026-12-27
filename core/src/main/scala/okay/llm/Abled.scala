@@ -162,12 +162,17 @@ object Abled:
     case Told(call: ToolCall, answer: String)
 
   /** THE USER'S WORDS, when the turn is the user's: after the last assistant's message there is no tool's result. The
-   * client's own additions (Claude Code's `<system-reminder>`, a system message after the user's) are not the words */
+   * client's own additions (Claude Code's `<system-reminder>`, a system message after the user's; codex's
+   * `<environment_context>`, its own message before the user's, and the instructions older ones sent so) are
+   * not the words */
   def asked(ask: Ask): Option[String] =
     val last = ask.messages.drop(ask.messages.lastIndexWhere(_("role") == Json.Str("assistant")) + 1)
     if last.exists(_("role") == Json.Str("tool")) then None
     else last.filter(_("role") == Json.Str("user")).map(_("content")).collect { case Json.Str(s) =>
-      s.replaceAll("(?s)<system-reminder>.*?</system-reminder>", "").trim }.find(_.nonEmpty)
+      clients.foldLeft(s)((t, tag) => t.replaceAll(s"(?s)<$tag>.*?</$tag>", "")).trim }.find(_.nonEmpty)
+
+  /** the spans a client adds to the user's message, or sends as one of its own */
+  private val clients = Vector("system-reminder", "environment_context", "user_instructions", "INSTRUCTIONS")
 
   private def told(ask: Ask, content: String, calls: Vector[ToolCall], answers: Vector[String]): Ask =
     ask.copy(messages = (ask.messages :+ Json.obj("role" -> Json.Str("assistant"), "content" -> Json.Str(content),
