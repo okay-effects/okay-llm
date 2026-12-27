@@ -159,3 +159,62 @@ class GatewaySuite extends munit.FunSuite:
     // waiting under a second is not worth a word
     assertEquals(Gateway.report(Timing(536, 170000000L, 6, 17000000000L, 535, 100000000L)),
       "536 in (535 cached), prefill 170 ms; 6 out, in 17.0 s")
+
+  // ---- OpenAI's Responses (codex)
+
+  private val responsesReq = """{"model": "m", "instructions": "You are codex.", "input": [
+    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]},
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Capital of France?"}]}]}"""
+
+  test("Responses: a request is the chat request it means — instructions, developer, calls and their outputs"):
+    val c = Responses.chat(Json.fromText("""{"model": "m", "instructions": "You are codex.", "input": [
+      {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]},
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run ls"}]},
+      {"type": "reasoning", "summary": []},
+      {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{\"cmd\":\"ls\"}"},
+      {"type": "function_call_output", "call_id": "c1", "output": "a.txt"}],
+      "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}},
+        {"type": "custom", "name": "apply_patch", "description": "patch"}, {"type": "web_search"},
+        {"type": "namespace", "name": "ns", "tools": []}], "max_output_tokens": 77}"""))
+    assertEquals(c("messages").list.map(_("role").string), Vector("system", "user", "assistant", "tool"))
+    assertEquals(c("messages").list.head("content").string, "You are codex.\n\nrules")
+    assertEquals(c("messages").list(2)("tool_calls").list.head("function")("name").string, "shell")
+    assertEquals(c("tools").list.map(_("function")("name").string), Vector("shell", "apply_patch"))
+    assertEquals(c("max_tokens").int, 77)
+    // the same Ask as the chat request would be
+    assertEquals(OpenAi.ask(c).messages.map(_("role").string), Vector("system", "user", "assistant", "tool"))
+
+  test("Responses: a whole response, its text a message item"):
+    val (status, _, body) = call("POST", "/v1/responses", responsesReq)
+    assertEquals(status, 200)
+    val j = Json.fromText(body)
+    assertEquals((j("object").string, j("status").string), ("response", "completed"))
+    assertEquals(j("output").list.head("content").list.head("text").string, "The capital is Paris.")
+    assert(j("usage").field("total_tokens").isDefined)
+
+  test("Responses: a stream — created, the text's deltas, the item done, completed last"):
+    val (status, kind, body) = call("POST", "/v1/responses", responsesReq.dropRight(1) + """, "stream": true}""")
+    assertEquals((status, kind), (200, "text/event-stream"))
+    val es = events(body)
+    assertEquals(es.head("type").string, "response.created")
+    assertEquals(es.last("type").string, "response.completed")
+    assertEquals(es.filter(_("type") == Json.Str("response.output_text.delta")).map(_("delta").string).mkString,
+      "The capital is Paris.")
+    assertEquals(es.map(_("sequence_number").int), es.indices.toVector)
+    val done = es.find(_("type") == Json.Str("response.output_item.done")).get
+    assertEquals(done("item")("content").list.head("text").string, "The capital is Paris.")
+    assertEquals(es.last("response")("output").list.size, 1)
+
+  test("Responses: a tool called is a function_call item; a custom tool's call its input unwrapped"):
+    val req = responsesReq.dropRight(1) +
+      """, "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]}"""
+    val j = Json.fromText(call("POST", "/v1/responses", req, toolAnswer)._3)
+    val call1 = j("output").list.last
+    assertEquals((call1("type").string, call1("name").string), ("function_call", "get_weather"))
+    assertEquals(Json.fromText(call1("arguments").string), Json.fromText("""{"city":"Paris"}"""))
+    assertEquals(j("output").list.head("content").list.head("text").string, "Checking.")
+    val patch = "<tool_call>\n{\"name\": \"apply_patch\", \"arguments\": {\"input\": \"*** Begin Patch\"}}\n</tool_call>"
+    val custom = responsesReq.dropRight(1) + """, "tools": [{"type": "custom", "name": "apply_patch"}]}"""
+    val es = events(call("POST", "/v1/responses", custom.dropRight(1) + """, "stream": true}""", patch)._3)
+    val item = es.find(_("type") == Json.Str("response.output_item.done")).get("item")
+    assertEquals((item("type").string, item("input").string), ("custom_tool_call", "*** Begin Patch"))

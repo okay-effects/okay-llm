@@ -65,6 +65,7 @@ serializing what it must. A request's `temperature`, `top_p`, `top_k`, `seed` re
 |---|---|
 | `POST /v1/chat/completions` | OpenAI: whole or streamed (server-sent events), tool calls, `reasoning_content`, usage |
 | `POST /v1/messages` | Anthropic: whole or streamed — `thinking`, `text`, `tool_use` blocks |
+| `POST /v1/responses` | OpenAI Responses (codex): the ask a chat request would be; whole or streamed |
 | `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /health` | |
 
 Claude Code's billing-header system block (a hash new each request) is dropped: a prompt that differs from its first

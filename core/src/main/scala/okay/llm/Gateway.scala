@@ -31,6 +31,7 @@ object Gateway:
             "has_more" -> Json.Bool(false), "first_id" -> s(ms.head), "last_id" -> s(ms.last))))
         case ("POST", "/v1/chat/completions") => body.fold(bad, b => openAi(b))
         case ("POST", "/v1/messages") => body.fold(bad, b => anthropic(b))
+        case ("POST", "/v1/responses") => body.fold(bad, b => responses(b))
         case ("POST", "/v1/messages/count_tokens") =>
           body.fold(bad, b =>
             Llm.count(Anthropic.ask(b)).flatMap(t => Http.json(200, Json.obj("input_tokens" -> n(t)))))
@@ -179,6 +180,76 @@ object Gateway:
               "stop_reason" -> s(Anthropic.stopReason(f)), "stop_sequence" -> Json.Null),
               "usage" -> Json.obj("output_tokens" -> n(f.timing.tokens)))))
             _ <- Http.send(event("message_stop", Json.obj("type" -> s("message_stop"))))
+            _ <- Http.close
+            _ <- Log.info(report(f.timing))
+          yield ()
+    yield ()
+
+  // ---- OpenAI's Responses
+
+  /** the stream's state: the next sequence number, whether the message item is open, its text so far */
+  private final case class Said(seq: Int, open: Boolean, text: String)
+
+  def responses[R[_]: Has[Llm] : Has[Http] : Has[Clock] : Has[Fresh] : Has[Log]](body: Json): Unit ! R =
+    val ask = OpenAi.ask(Responses.chat(body))
+    val stream = body.field("stream").contains(Json.Bool(true))
+    val custom = Responses.customTools(body)
+    import Responses.event
+    for
+      ids <- ident
+      (id, created) = ids
+      model <- ask.model.fold(Llm.name)(pure)
+      _ <-
+        if !stream then Llm.complete(ask).flatMap(f => Log.info(report(f.timing)).andThen(Http.json(200,
+          Responses.response(id, model, created, "completed", Responses.items(id, f, custom),
+            Some(Responses.usage(f))))))
+        else
+          val item = s"msg_$id"
+          def text(st: Said, parts: Vector[Part]): (Said, Vector[String]) =
+            parts.collect { case Part.Text(t) if t.nonEmpty => t }.foldLeft((st, Vector.empty[String])) {
+              case ((st, out), t) =>
+                val opened = if st.open then Vector.empty else Vector(
+                  event("response.output_item.added", st.seq, "output_index" -> n(0), "item" -> Json.obj(
+                    "type" -> s("message"), "id" -> s(item), "status" -> s("in_progress"),
+                    "role" -> s("assistant"), "content" -> Json.arr())),
+                  event("response.content_part.added", st.seq + 1, "item_id" -> s(item), "output_index" -> n(0),
+                    "content_index" -> n(0), "part" -> Json.obj("type" -> s("output_text"), "text" -> s(""),
+                      "annotations" -> Json.arr())))
+                val seq = st.seq + opened.size
+                (Said(seq + 1, true, st.text + t), out ++ opened :+ event("response.output_text.delta", seq,
+                  "item_id" -> s(item), "output_index" -> n(0), "content_index" -> n(0), "delta" -> s(t)))
+            }
+          val streamer = Streamer(ask.thinking)
+          for
+            g <- Llm.start(ask)
+            _ <- Http.open(200, "text/event-stream")
+            _ <- Http.send(event("response.created", 0, "response" ->
+              Responses.response(id, model, created, "in_progress", Vector.empty, None)))
+            st1 <- pieces(g, Said(1, false, "")) { (st, p) =>
+              val (st2, out) = text(st, streamer.push(p))
+              sendAll(out).as(st2)
+            }
+            (st2, tail) = text(st1, streamer.flush())
+            f <- Llm.finish(g)
+            said = st2.text.trim
+            message = if st2.open then Vector(Responses.messageItem(id, said)) else Vector.empty
+            closing = if !st2.open then Vector.empty else Vector(
+              event("response.output_text.done", st2.seq, "item_id" -> s(item), "output_index" -> n(0),
+                "content_index" -> n(0), "text" -> s(said)),
+              event("response.content_part.done", st2.seq + 1, "item_id" -> s(item), "output_index" -> n(0),
+                "content_index" -> n(0), "part" -> Json.obj("type" -> s("output_text"), "text" -> s(said),
+                  "annotations" -> Json.arr())),
+              event("response.output_item.done", st2.seq + 2, "output_index" -> n(0), "item" -> message.head))
+            calls = f.reply.toolCalls.zipWithIndex.map((c, k) => Responses.callItem(id, k, c, custom))
+            seq0 = st2.seq + closing.size
+            callEvents = calls.zipWithIndex.flatMap { (c, k) =>
+              val at = "output_index" -> n(message.size + k)
+              Vector(event("response.output_item.added", seq0 + 2 * k, at, "item" -> c),
+                event("response.output_item.done", seq0 + 2 * k + 1, at, "item" -> c))
+            }
+            _ <- sendAll(tail ++ closing ++ callEvents)
+            _ <- Http.send(event("response.completed", seq0 + callEvents.size, "response" ->
+              Responses.response(id, model, created, "completed", message ++ calls, Some(Responses.usage(f)))))
             _ <- Http.close
             _ <- Log.info(report(f.timing))
           yield ()
