@@ -83,7 +83,15 @@ object Responses:
       (if tools.nonEmpty then Seq("tools" -> Json.Arr(tools)) else Nil) ++
       body.field("max_output_tokens").map("max_tokens" -> _) ++
       body.field("temperature").map("temperature" -> _) ++ body.field("top_p").map("top_p" -> _) ++
-      effort.map("reasoning_effort" -> _))*)
+      effort.map("reasoning_effort" -> _) ++ format(body).map("response_format" -> _))*)
+
+  /** the answer's format (`text.format`) as the chat API writes it: a schema's name, schema, strict one level down */
+  private def format(body: Json): Option[Json] =
+    body.field("text").flatMap(_.field("format")).filter(_.field("type").exists(_ != s("text"))).map {
+      case f: Json.Obj if f.field("type").contains(s("json_schema")) && !f.has("json_schema") =>
+        Json.obj("type" -> s("json_schema"), "json_schema" -> f.without("type"))
+      case f => f
+    }
 
   // ---- the turn's output
 

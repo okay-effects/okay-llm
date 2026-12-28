@@ -184,6 +184,15 @@ class GatewaySuite extends munit.FunSuite:
     // the same Ask as the chat request would be
     assertEquals(OpenAi.ask(c).messages.map(_("role").string), Vector("system", "user", "assistant", "tool"))
 
+  test("Responses: the answer's format is the chat request's response_format"):
+    def format(text: String) =
+      OpenAi.ask(Responses.chat(Json.fromText(s"""{"input": "hi", "text": $text}"""))).format.map(_.render)
+    assertEquals(format("""{"format":{"type":"json_schema","name":"n","strict":true,"schema":{"type":"object"}}}"""),
+      Some("""{"type":"json_schema","json_schema":{"name":"n","strict":true,"schema":{"type":"object"}}}"""))
+    assertEquals(format("""{"format":{"type":"json_object"}}"""), Some("""{"type":"json_object"}"""))
+    assertEquals(format("""{"format":{"type":"text"}}"""), None)
+    assertEquals(format("""{"verbosity":"low"}"""), None)
+
   test("Responses: a whole response, its text a message item"):
     val (status, _, body) = call("POST", "/v1/responses", responsesReq)
     assertEquals(status, 200)
