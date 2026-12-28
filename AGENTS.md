@@ -146,3 +146,12 @@ Build: `sbt test`, `sbt publishLocal` (okay-mlx depends on it). Lines at most 12
 - Also in `read`: `Adapted` — LoRA adapters beside the 4-bit base on any `Compute` (several, one in use; on or off);
   in `mlx`: `AdapterExport` — mlx-scala's `Lora.save` written as `Adapted` reads it (4 bits + a 4-bit residual).
   Both moved from okay-desk 2026-11-16.
+
+## symdex (2026-12-28)
+
+- Who calls, implements or uses a symbol, and which tests to run after a change: ask symdex, not grep: it
+  knows unqualified calls, overloads and dispatch. Text, comments, JSON, scripts: grep. MCP `symdex`, or
+  `~/.symdex/current/symdex/bin/symdex` with `references query=Abled callers=true`,
+  `query 'goal=tests_for(@Abled, T)'`.
+- The index follows the last JVM compile of THIS checkout: `sbt coreJVM/Test/compile`; a worktree needs its own.
+  The MCP entry is each machine's own: `claude mcp add -s local symdex -- <symdex> serve --root <checkout> --lean`.
