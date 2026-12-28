@@ -49,6 +49,25 @@ class AbledSuite extends munit.FunSuite:
     assertEquals(m.asked(1).messages.map(_("role").string), Vector("user", "assistant", "tool"))
     assertEquals(m.asked(1).messages.last("content").string, "42, proved")
 
+  test("a turn that only says the question again is begun once more, and its reader never sees that"):
+    val m = Script(calls("solve"), " 6*7?\n", "It is 42.")
+    assertEquals(openAi(Abled(m, Vector(solve)))("message")("content").string, "It is 42.")
+    assertEquals(m.asked.map(_.tools.size), Vector(1, 1, 0))
+    val streamed = post("/v1/chat/completions", Abled(Script(calls("solve"), "6*7?", "It is 42."), Vector(solve)),
+      """{"stream":true,"messages":[{"role":"user","content":"6*7?"}]}""")
+    assert(!streamed.contains("7?") && streamed.contains("2."), streamed)
+    // the same when something was computed before the model began
+    val told = Abled.First.Told(ToolCall("solve", Json.obj("task" -> Json.Str("6*7?"))), "42")
+    val before = Script(calls("solve"), "6*7?", "It is 42.")
+    assertEquals(openAi(Abled(before, Vector(solve), _ => told))("message")("content").string, "It is 42.")
+    // what begins as the question does, or is a part of it, is an answer
+    for answer <- Vector("6*7? It is 42.", "6", "6*7 is 42") do
+      val s = Script(calls("solve"), answer)
+      assertEquals(openAi(Abled(s, Vector(solve)))("message")("content").string, answer)
+      assertEquals(s.asked.size, 2)
+    // with no call of ours the model's words are its own
+    assertEquals(openAi(Abled(Script("6*7?"), Vector(solve)))("message")("content").string, "6*7?")
+
   test("a stream of either API carries the same text and never the call"):
     for path <- Seq("/v1/chat/completions", "/v1/messages") do
       val got = post(path, Abled(Script("Let me see. " + calls("solve"), "It is 42."), Vector(solve)),
