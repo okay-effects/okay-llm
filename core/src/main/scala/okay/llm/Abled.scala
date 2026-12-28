@@ -20,7 +20,7 @@ final case class Own(spec: Json, answer: Json => String):
  * what it has. The same call made again has the same answer and ends the calls (a model asked nothing made one up and
  * called `solve` on it for ten minutes, a minute a call). A turn that would end with nothing said is begun once more
  * without the tools: a model went on calling until it could not, and its reader got an empty answer. So is one that
- * would only say the user's message again: with its call answered twice alike, a model wrote the question and stopped.
+ * would only say the user's message again: having read what was computed, a model wrote the question and stopped.
  */
 final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.First = _ => Abled.First.Pass,
     most: Int = 6, seconds: Int = 120) extends Llm.Backend:
@@ -33,10 +33,10 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
     else
       val question = Abled.asked(ask)
       (if question.isEmpty then Abled.First.Pass else before(ask)) match
-        case Abled.First.Pass => Turn(equipped(ask), question.getOrElse(""))
+        case Abled.First.Pass => Turn(equipped(ask), question.getOrElse(""), helped = false)
         case Abled.First.Said(text) => Abled.said(text)
         case Abled.First.Told(call, answer) =>
-          Turn(equipped(Abled.told(ask, "", Vector(call), Vector(answer))), question.getOrElse(""))
+          Turn(equipped(Abled.told(ask, "", Vector(call), Vector(answer))), question.getOrElse(""), helped = true)
 
   private def takes(ask: Ask): Boolean =
     own.nonEmpty && ask.format.isEmpty &&
@@ -50,7 +50,8 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
       val theirs = ask.tools.flatMap(t => t.field("function").flatMap(_.field("name"))).map(_.string).toSet
       ask.copy(tools = ask.tools ++ own.filterNot(o => theirs(o.name)).map(_.spec))
 
-  private final class Turn(first: Ask, question: String) extends Llm.Generation:
+  /** `helped`: an ability answered before the model began */
+  private final class Turn(first: Ask, question: String, helped: Boolean) extends Llm.Generation:
     private val offered = own.filter(o => first.tools.contains(o.spec)).map(o => o.name -> o).toMap
     private var ask = first
     private var gen = inner.start(first)
@@ -86,7 +87,7 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
       val upTo = if at >= 0 then at else held.length - tail(held)
       val s = held.substring(0, upTo)
       // the question again, so far: shown when the text goes another way, or ends as a part of it
-      if round > 0 && !unarmed && shown.isEmpty && !s.isBlank && question.startsWith(s.trim) then return ""
+      if (helped || round > 0) && !unarmed && shown.isEmpty && !s.isBlank && question.startsWith(s.trim) then return ""
       held.delete(0, upTo)
       s
 
@@ -99,7 +100,7 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
         val rest = if hidden then reply.content else if mine.isEmpty then held.toString else ""
         held.clear()
         val whole = (shown.toString + rest).trim
-        if round > 0 && !unarmed && theirs.isEmpty && (whole.isEmpty || whole == question) then
+        if (helped || round > 0) && !unarmed && theirs.isEmpty && (whole.isEmpty || whole == question) then
           unarmed = true
           said :+= reply.copy(content = "", toolCalls = Vector.empty)
           gen.close()

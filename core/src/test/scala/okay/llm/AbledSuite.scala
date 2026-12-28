@@ -60,6 +60,8 @@ class AbledSuite extends munit.FunSuite:
     val told = Abled.First.Told(ToolCall("solve", Json.obj("task" -> Json.Str("6*7?"))), "42")
     val before = Script(calls("solve"), "6*7?", "It is 42.")
     assertEquals(openAi(Abled(before, Vector(solve), _ => told))("message")("content").string, "It is 42.")
+    val atOnce = Script("6*7?", "It is 42.")
+    assertEquals(openAi(Abled(atOnce, Vector(solve), _ => told))("message")("content").string, "It is 42.")
     // what begins as the question does, or is a part of it, is an answer
     for answer <- Vector("6*7? It is 42.", "6", "6*7 is 42") do
       val s = Script(calls("solve"), answer)
