@@ -156,6 +156,23 @@ class AbledSuite extends munit.FunSuite:
     assertEquals(openAi(told)("message")("content").string, "As computed: 42.")
     assertEquals(m.asked.head.messages.map(_("role").string), Vector("user", "assistant", "tool"))
 
+  test("told all that is asked: no tools for the first question of a chat, all as ever for an agent or a long chat"):
+    def tools(rest: String, messages: String) =
+      val m = Script("42.")
+      val b = Abled(m, Vector(solve), _ => Abled.First.Told(ToolCall("solve", Json.obj()), "42", all = true))
+      val _ = post("/v1/chat/completions", b, s"""{"messages":[$messages]$rest}""")
+      m.asked.head.tools.map(_("function")("name").string).toVector
+    val user = """{"role":"user","content":"6*7?"}"""
+    assertEquals(tools("", user), Vector.empty)
+    assertEquals(tools(s""","tools":[${spec("read").render}]""", user), Vector("read", "solve"))
+    assertEquals(tools("", s"""$user,{"role":"assistant","content":"42"},$user"""), Vector("solve"))
+    // it calls all the same: answered here, never the client's
+    val calling = Script(calls("solve"), "It is 42.")
+    val b = Abled(calling, Vector(solve), _ => Abled.First.Told(ToolCall("solve", Json.obj()), "42", all = true))
+    val got = openAi(b)("message")
+    assertEquals(got("content").string, "It is 42.")
+    assertEquals(got.field("tool_calls"), None)
+
   test("the user's words: not a tool's result, not what a client adds"):
     def of(messages: (String, String)*) = Abled.asked(Ask(messages.toVector.map((r, c) =>
       Json.obj("role" -> Json.Str(r), "content" -> Json.Str(c)))))

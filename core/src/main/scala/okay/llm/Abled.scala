@@ -35,8 +35,14 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
       (if question.isEmpty then Abled.First.Pass else before(ask)) match
         case Abled.First.Pass => Turn(equipped(ask), question.getOrElse(""), helped = false)
         case Abled.First.Said(text) => Abled.said(text)
-        case Abled.First.Told(call, answer) =>
-          Turn(equipped(Abled.told(ask, "", Vector(call), Vector(answer))), question.getOrElse(""), helped = true)
+        case Abled.First.Told(call, answer, all) =>
+          val told = Abled.told(ask, "", Vector(call), Vector(answer))
+          Turn(if all && alone(ask) then told else equipped(told), question.getOrElse(""), helped = true)
+
+  /** the first question of a chat with no tools of a client: the own tools left out cost it nothing. The tools stand at
+   * the head of a prompt: without them an agent's context, or a long chat, would be read anew */
+  private def alone(ask: Ask): Boolean =
+    ask.tools.isEmpty && !ask.messages.exists(_("role") == Json.Str("assistant"))
 
   private def takes(ask: Ask): Boolean =
     own.nonEmpty && ask.format.isEmpty &&
@@ -45,14 +51,16 @@ final class Abled(inner: Llm.Backend, own: Vector[Own], before: Ask => Abled.Fir
   /** the model's own tools last: what a client's requests share from the start stays shared. A client's tool of the
    * same name wins */
   private def equipped(ask: Ask): Ask =
-    if !takes(ask) then ask
-    else
-      val theirs = ask.tools.flatMap(t => t.field("function").flatMap(_.field("name"))).map(_.string).toSet
-      ask.copy(tools = ask.tools ++ own.filterNot(o => theirs(o.name)).map(_.spec))
+    if !takes(ask) then ask else ask.copy(tools = ask.tools ++ mineBeside(ask.tools).map(_.spec))
+  private def mineBeside(tools: Seq[Json]): Vector[Own] =
+    val theirs = tools.filterNot(t => own.exists(_.spec == t))
+      .flatMap(t => t.field("function").flatMap(_.field("name"))).map(_.string).toSet
+    own.filterNot(o => theirs(o.name))
 
   /** `helped`: an ability answered before the model began */
   private final class Turn(first: Ask, question: String, helped: Boolean) extends Llm.Generation:
-    private val offered = own.filter(o => first.tools.contains(o.spec)).map(o => o.name -> o).toMap
+    // also when they are not in the prompt: a call made after the example of the one told is answered, not the client's
+    private val offered = mineBeside(first.tools).map(o => o.name -> o).toMap
     private var ask = first
     private var gen = inner.start(first)
     private var round = 0
@@ -166,8 +174,9 @@ object Abled:
     case Pass
     /** the turn's whole answer: the model is not asked */
     case Said(text: String)
-    /** a call as if the model had made it, and its answer: the model goes on from there */
-    case Told(call: ToolCall, answer: String)
+    /** a call as if the model had made it, and its answer: the model goes on from there. `all`: the answer has all that
+     * is asked, so the model is offered no tools where that is free: told not to compute it again, it still did */
+    case Told(call: ToolCall, answer: String, all: Boolean = false)
 
   /** THE USER'S WORDS, when the turn is the user's: after the last assistant's message there is no tool's result. The
    * client's own additions (Claude Code's `<system-reminder>`, a system message after the user's; codex's
