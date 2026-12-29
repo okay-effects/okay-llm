@@ -9,7 +9,7 @@ import scala.concurrent.Future
  * `Compute` ON APPLE'S GPU through mlx-scala: the fourth handler of the one forward (`Qwen3Compute`), beside the
  * CPU, WebGPU and WebGL2 — so the JVM runs the SAME program as the browser, and mlx-scala's own forward is no longer
  * a second implementation the laws must bridge. Thin: every op is one of MLX's (quantized matmul in MLX's own
- * layout, rms_norm, rope, matmul + softmax for the attention with a causal mask of the positions). Tensors are
+ * layout, rms_norm, rope, the fused causal attention). Tensors are
  * float32 arrays owned by the handler's scope; `release` frees one, `close` all.
  */
 final class OnMlx extends Compute:
@@ -39,24 +39,14 @@ final class OnMlx extends Compute:
     val roped = Mlx.rope(byHead, headDim, traditional = false, base = theta, scale = 1f, offset = pos0); t += roped
     val back = Mlx.transpose(roped, 1, 0, 2); t += back
     Mlx.reshape(back, rows, heads * headDim) }
+  // MLX's fused kernel: tiles and a running softmax, no matrix of scores and no mask made
   def attention(q: T, k: T, v: T, heads: Int, kvHeads: Int, headDim: Int, pos0: Int): T = freeing { t =>
-    val rows = q.dim(0); val kRows = k.dim(0); val rep = heads / kvHeads
-    def grouped(x: Arr, n: Int, hs: Int, groups: Int, per: Int): Arr =
-      val a = Mlx.reshape(x, n, hs, headDim); val b = Mlx.transpose(a, 1, 0, 2); t ++= Seq(a, b)
-      val c = Mlx.reshape(b, groups, per, n, headDim); t += c; c
-    // the heads grouped by their kv head: q [kvHeads, rep, rows, headDim] against k, v [kvHeads, 1, kRows, headDim]
-    val qh = grouped(q, rows, heads, kvHeads, rep); val kh = grouped(k, kRows, kvHeads, kvHeads, 1); val vh = grouped(v, kRows, kvHeads, kvHeads, 1)
-    val kt = Mlx.transpose(kh, 0, 1, 3, 2); val raw = Mlx.matmul(qh, kt); val scale = Mlx.scalar(1f / math.sqrt(headDim.toDouble).toFloat)
-    val scores = Mlx.multiply(raw, scale); val masked = Mlx.add(scores, causal(rows, kRows, pos0)); val probs = Mlx.softmax(masked, -1)
-    val out = Mlx.matmul(probs, vh) // kvHeads × rep × rows × headDim
-    val o1 = Mlx.reshape(out, heads, rows, headDim); val o2 = Mlx.transpose(o1, 1, 0, 2)
-    t ++= Seq(kt, raw, scale, scores, masked, probs, out, o1, o2)
-    Mlx.reshape(o2, rows, heads * headDim) }
-  // causal: the query at pos0 + i sees the keys at positions up to it; one mask per shape, kept (a reading asks the
-  // same shapes again and again)
-  private val masks = scala.collection.mutable.Map.empty[(Int, Int, Int), Arr]
-  private def causal(rows: Int, kRows: Int, pos0: Int): Arr = masks.getOrElseUpdate((rows, kRows, pos0),
-    Mlx.floats(Array.tabulate(rows * kRows)(i => if i % kRows <= pos0 + i / kRows then 0f else Float.NegativeInfinity), rows, kRows))
+    def byHead(x: Arr, hs: Int): Arr =
+      val a = Mlx.reshape(x, 1, x.dim(0), hs, headDim); val b = Mlx.transpose(a, 0, 2, 1, 3); t ++= Seq(a, b); b
+    val scale = 1f / math.sqrt(headDim.toDouble).toFloat
+    val out = Mlx.attention(byHead(q, heads), byHead(k, kvHeads), byHead(v, kvHeads), scale, causal = true)
+    val back = Mlx.transpose(out, 0, 2, 1, 3); t ++= Seq(out, back)
+    Mlx.reshape(back, q.dim(0), heads * headDim) }
   def concat(a: T, b: T): T = Mlx.concatenate(Seq(a, b), 0)
   def add(a: T, b: T): T = Mlx.add(a, b)
   def swiglu(gate: T, up: T): T = freeing { t => val g = Mlx.silu(gate); t += g; Mlx.multiply(g, up) }

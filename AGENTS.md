@@ -125,13 +125,19 @@ Build: `sbt test`, `sbt publishLocal` (okay-mlx depends on it). Lines at most 12
   2048 wide in a linear layout, words as RGBA32UI); `Selftest` is the page's main (browser/index.html).
 - Laws: `QWEN_DIR=<model dir> sbt qwenJVM/test` (the cache, the head, the split, the blocks, the skipped parts; an untied head copying the embedding == the tied) and `sbt mlx/test` (OnMlx == OnCpu, the independent implementation); `scripts/selftest.sh` (WebGPU and WebGL2
   against the CPU in Chromium, the model copied from the HuggingFace cache; `MODEL_DIR` to pick another).
+- ATTENTION KEEPS NO MATRIX OF SCORES (2026-12-29, FlashAttention's tiles): WebGPU one kernel, 64 scores in the
+  workgroup's memory folded under a running maximum; WebGL2 (no shared memory) a texture of at most a sixth of the pool,
+  used again by each tile of rows and heads; `OnMlx` MLX's fused kernel. Ten attentions at Qwen3-0.6B's shape
+  (`browser/index.html?attention=<rows>`), before -> after, MB held: WebGPU 711 -> 101 at 1000 rows, 2644 -> 203 at
+  2000, not slower; WebGL2 87 -> 39 at 1000, 1.1-2.4 times slower there (noisy). At 2000 rows WebGL2 was WRONG before:
+  the scores were taller than a texture may be (4096) and cut in silence.
 - Shaders: `half` is reserved in GLSL ES; loops with uniform bounds are fine in ES 3.00.
 
 ## mlx (2026-11-07)
 
 - `mlx` (JVM, artifact okay-llm-qwen-mlx): `OnMlx` — `Compute` on Apple's GPU through mlx-scala, the fourth handler
-  of the one forward (`Qwen3Compute`): quantized matmul in MLX's layout, rms_norm, rope, matmul + softmax with a
-  causal mask of the positions. The JVM runs the same program as the browser; mlx-scala's own forward is not needed
+  of the one forward (`Qwen3Compute`): quantized matmul in MLX's layout, rms_norm, rope, the fused
+  causal attention. The JVM runs the same program as the browser; mlx-scala's own forward is not needed
   for reading. Law: `QWEN_DIR=<model dir> sbt mlx/test` (OnMlx == OnCpu: states within 1e-3 of their scale, the
   same next token; the cached prefix then the rest == the whole). Needs the native library (`MLX_SCALA_LIB`).
 

@@ -39,11 +39,11 @@ final class OnWebGpu private (device: js.Dynamic, val adapter: String)(using Exe
     device.createComputePipeline(literal(layout = "auto",
       compute = literal(module = device.createShaderModule(literal(code = code)), entryPoint = "main")))
   private lazy val linearP = pipeline(Wgsl.linear); private lazy val normP = pipeline(Wgsl.rmsNorm)
-  private lazy val ropeP = pipeline(Wgsl.headNormRope); private lazy val scoresP = pipeline(Wgsl.scores)
-  private lazy val attendP = pipeline(Wgsl.attend); private lazy val addP = pipeline(Wgsl.add)
+  private lazy val ropeP = pipeline(Wgsl.headNormRope); private lazy val attendP = pipeline(Wgsl.attention)
+  private lazy val addP = pipeline(Wgsl.add)
   private lazy val swigluP = pipeline(Wgsl.swiglu); private lazy val logProbP = pipeline(Wgsl.logProb)
-  private lazy val ropeSegP = pipeline(Wgsl.headNormRopeSegments); private lazy val scoresSegP = pipeline(Wgsl.scoresSegments)
-  private lazy val attendSegP = pipeline(Wgsl.attendSegments)
+  private lazy val ropeSegP = pipeline(Wgsl.headNormRopeSegments)
+  private lazy val attendSegP = pipeline(Wgsl.attentionSegments)
 
   private var enc: js.Dynamic = null
   private val pending = scala.collection.mutable.ArrayBuffer.empty[(js.Dynamic, Int)]
@@ -94,12 +94,10 @@ final class OnWebGpu private (device: js.Dynamic, val adapter: String)(using Exe
   def attention(q: T, k: T, v: T, heads: Int, kvHeads: Int, headDim: Int, pos0: Int): T =
     val n = q.rows; val nk = k.rows
     require(nk == pos0 + n, s"k has $nk rows for $pos0 + $n")
-    val scores = buffer(n * heads * nk * 4, STORAGE)
+    require(headDim <= 256, s"a head of $headDim: the kernel keeps at most 256 sums")
     val p = params(Seq(n, heads, kvHeads, headDim), Seq((1.0 / math.sqrt(headDim)).toFloat, pos0.toFloat))
-    dispatch(scoresP, Seq(p, q.buffer, k.buffer, scores), (nk + 63) / 64, n, heads)
     val out = T(n, heads * headDim, buffer(n * heads * headDim * 4, STORAGE | COPY_SRC | COPY_DST))
-    dispatch(attendP, Seq(p, scores, v.buffer, out.buffer), (headDim + 63) / 64, n, heads)
-    destroyLater(scores, n * heads * nk * 4)
+    dispatch(attendP, Seq(p, q.buffer, k.buffer, v.buffer, out.buffer), n, heads)
     out
   def concat(a: T, b: T): T =
     val out = T(a.rows + b.rows, a.cols, buffer((a.rows + b.rows) * a.cols * 4, STORAGE | COPY_SRC | COPY_DST))
@@ -127,14 +125,12 @@ final class OnWebGpu private (device: js.Dynamic, val adapter: String)(using Exe
     out
   override def attentionSegments(q: T, kPre: T, vPre: T, k: T, v: T, heads: Int, kvHeads: Int, headDim: Int,
       pos0: Int, starts: Array[Int], rows: Int): T =
-    val (st, longest) = rowStarts(starts, rows)
-    val nk = pos0 + longest
-    val scores = buffer(rows * heads * nk * 4, STORAGE)
-    val p = params(Seq(rows, heads, kvHeads, headDim), Seq((1.0 / math.sqrt(headDim)).toFloat, pos0.toFloat, longest.toFloat))
-    dispatch(scoresSegP, Seq(p, q.buffer, kPre.buffer, k.buffer, st, scores), (nk + 63) / 64, rows, heads)
+    val (st, _) = rowStarts(starts, rows)
+    require(headDim <= 256, s"a head of $headDim: the kernel keeps at most 256 sums")
+    val p = params(Seq(rows, heads, kvHeads, headDim), Seq((1.0 / math.sqrt(headDim)).toFloat, pos0.toFloat))
     val out = T(rows, heads * headDim, buffer(rows * heads * headDim * 4, STORAGE | COPY_SRC | COPY_DST))
-    dispatch(attendSegP, Seq(p, scores, vPre.buffer, v.buffer, st, out.buffer), (headDim + 63) / 64, rows, heads)
-    destroyLater(scores, rows * heads * nk * 4); destroyLater(st, rows * 4)
+    dispatch(attendSegP, Seq(p, q.buffer, kPre.buffer, k.buffer, vPre.buffer, v.buffer, st, out.buffer), rows, heads)
+    destroyLater(st, rows * 4)
     out
   // the log-probability on the device: the logits, then a thread a row (its max, its sum, its column); n floats back
   override def logProbs(x: T, w: W, n: Int, columns: Array[Int])(using ExecutionContext): Future[Array[Float]] =
@@ -234,49 +230,66 @@ object Wgsl:
     y[base + i] = x1 * c - x2 * sn; y[base + half + i] = x2 * c + x1 * sn;
   }
 }"""
-  /** the scores s[t, h, j] = q[t, h] · k[j, kv(h)] scaled, -1e30 beyond the causal edge */
-  val scores: String = head + """
+  /** ATTENTION IN ONE KERNEL, NO MATRIX OF SCORES (FlashAttention's tiles): a workgroup a row and head; 64 keys at a
+   * time their scores in the workgroup's memory, a thread a score, then each thread folds them into its own columns of
+   * the output (i, i + 64, ...) under a running maximum: when it grows, the sums so far are scaled by exp(old − new).
+   * The scores were a buffer of n · heads · nk floats a layer, all layers' alive until the submit.
+   * `bindings` from 1 on, the last the output y; `count` the keys the row sees, `key` and `value` read one of them */
+  private def fused(bindings: String, count: String, reads: String): String = head + bindings + reads + s"""
+var<workgroup> sc: array<f32, 64>;
+@compute @workgroup_size(64) fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) me: u32) {
+  let t = g.x; let hd = g.y; let heads = p.a.y; let kv = p.a.z; let dim = p.a.w; let pos0 = u32(p.b.y);
+  let count = $count;
+  let kvh = hd / (heads / kv); let qb = (t * heads + hd) * dim;
+  var mine = 0u; if (me < dim) { mine = (dim - me + 63u) / 64u; }
+  var m = -1e30; var z = 0.0; var acc = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+  for (var b = 0u; b < count; b += 64u) {
+    let j = b + me; var s = -1e30;
+    if (j < count) {
+      s = 0.0;
+      for (var i = 0u; i < dim; i++) { s += q[qb + i] * key(t, j, kvh * dim + i, kv * dim, pos0); }
+      s *= p.b.x;
+    }
+    sc[me] = s;
+    workgroupBarrier();
+    var top = m;
+    for (var i = 0u; i < 64u; i++) { top = max(top, sc[i]); }
+    let keep = exp(m - top); z *= keep;
+    for (var c = 0u; c < mine; c++) { acc[c] *= keep; }
+    m = top;
+    for (var i = 0u; i < min(64u, count - b); i++) {
+      let w = exp(sc[i] - m); z += w;
+      for (var c = 0u; c < mine; c++) { acc[c] += w * value(t, b + i, kvh * dim + me + c * 64u, kv * dim, pos0); }
+    }
+    workgroupBarrier();
+  }
+  for (var c = 0u; c < mine; c++) { y[qb + me + c * 64u] = acc[c] / z; }
+}"""
+  /** y[t, h] = Σ_j softmax_j(q[t, h] · k[j, kv(h)]) v[j, kv(h)] over the keys up to pos0 + t */
+  val attention: String = fused("""
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
-@group(0) @binding(3) var<storage, read_write> s: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let j = id.x; let t = id.y; let hd = id.z; let n = p.a.x; let heads = p.a.y; let kv = p.a.z; let dim = p.a.w;
-  let pos0 = u32(p.b.y); let nk = pos0 + n;
-  if (j >= nk) { return; }
-  let at = (t * heads + hd) * nk + j;
-  if (j > pos0 + t) { s[at] = -1e30; return; }
-  let kvh = hd / (heads / kv);
-  var acc = 0.0;
-  for (var i = 0u; i < dim; i++) { acc += q[t * heads * dim + hd * dim + i] * k[j * kv * dim + kvh * dim + i]; }
-  s[at] = acc * p.b.x;
-}"""
-  /** y[t, h, i] = softmax_j(s[t, h, j]) · v[j, kv(h), i] */
-  val attend: String = head + """
-@group(0) @binding(1) var<storage, read> s: array<f32>;
-@group(0) @binding(2) var<storage, read> v: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x; let t = id.y; let hd = id.z; let n = p.a.x; let heads = p.a.y; let kv = p.a.z; let dim = p.a.w;
-  if (i >= dim) { return; }
-  let pos0 = u32(p.b.y); let nk = pos0 + n; let last = pos0 + t;
-  let row = (t * heads + hd) * nk; let kvh = hd / (heads / kv);
-  var m = -1e30;
-  for (var j = 0u; j <= last; j++) { m = max(m, s[row + j]); }
-  var z = 0.0;
-  for (var j = 0u; j <= last; j++) { z += exp(s[row + j] - m); }
-  var acc = 0.0;
-  for (var j = 0u; j <= last; j++) { acc += exp(s[row + j] - m) / z * v[j * kv * dim + kvh * dim + i]; }
-  y[t * heads * dim + hd * dim + i] = acc;
-}"""
-  private def elementwise(expr: String) = head + s"""
-@group(0) @binding(1) var<storage, read> a: array<f32>;
-@group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.y * 4194240u + id.x; if (i >= p.a.x) { return; }
-  let g = a[i]; let u = b[i];
-  y[i] = $expr;
-}"""
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;""", "pos0 + t + 1u", """
+fn key(t: u32, j: u32, i: u32, row: u32, pos0: u32) -> f32 { return k[j * row + i]; }
+fn value(t: u32, j: u32, i: u32, row: u32, pos0: u32) -> f32 { return v[j * row + i]; }""")
+  /** packed: key j < pos0 the prefix's row j, else the row's own segment's row (start + j − pos0) up to itself */
+  val attentionSegments: String = fused("""
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> kp: array<f32>;
+@group(0) @binding(3) var<storage, read> k: array<f32>;
+@group(0) @binding(4) var<storage, read> vp: array<f32>;
+@group(0) @binding(5) var<storage, read> v: array<f32>;
+@group(0) @binding(6) var<storage, read> st: array<u32>;
+@group(0) @binding(7) var<storage, read_write> y: array<f32>;""", "pos0 + t - st[t] + 1u", """
+fn key(t: u32, j: u32, i: u32, row: u32, pos0: u32) -> f32 {
+  if (j < pos0) { return kp[j * row + i]; }
+  return k[(st[t] + j - pos0) * row + i];
+}
+fn value(t: u32, j: u32, i: u32, row: u32, pos0: u32) -> f32 {
+  if (j < pos0) { return vp[j * row + i]; }
+  return v[(st[t] + j - pos0) * row + i];
+}""")
   /** the rotation of packed segments: as headNormRope, the position pos0 + (r − the row's segment start) */
   val headNormRopeSegments: String = head + """
 @group(0) @binding(1) var<storage, read> x: array<f32>;
@@ -297,53 +310,14 @@ object Wgsl:
     y[base + i] = x1 * c - x2 * sn; y[base + half + i] = x2 * c + x1 * sn;
   }
 }"""
-  /** packed scores: key j < pos0 the prefix's row j, else the row's own segment's row (start + j − pos0) up to itself */
-  val scoresSegments: String = head + """
-@group(0) @binding(1) var<storage, read> q: array<f32>;
-@group(0) @binding(2) var<storage, read> kp: array<f32>;
-@group(0) @binding(3) var<storage, read> k: array<f32>;
-@group(0) @binding(4) var<storage, read> st: array<u32>;
-@group(0) @binding(5) var<storage, read_write> s: array<f32>;
+  private def elementwise(expr: String) = head + s"""
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let j = id.x; let t = id.y; let hd = id.z; let heads = p.a.y; let kv = p.a.z; let dim = p.a.w;
-  let pos0 = u32(p.b.y); let nk = pos0 + u32(p.b.z);
-  if (j >= nk) { return; }
-  let at = (t * heads + hd) * nk + j;
-  let own = t - st[t];
-  if (j > pos0 + own) { s[at] = -1e30; return; }
-  let kvh = hd / (heads / kv);
-  var acc = 0.0;
-  if (j < pos0) {
-    for (var i = 0u; i < dim; i++) { acc += q[t * heads * dim + hd * dim + i] * kp[j * kv * dim + kvh * dim + i]; }
-  } else {
-    let kr = st[t] + (j - pos0);
-    for (var i = 0u; i < dim; i++) { acc += q[t * heads * dim + hd * dim + i] * k[kr * kv * dim + kvh * dim + i]; }
-  }
-  s[at] = acc * p.b.x;
-}"""
-  /** packed attention: softmax over the row's keys (the prefix and its segment up to itself), its values */
-  val attendSegments: String = head + """
-@group(0) @binding(1) var<storage, read> s: array<f32>;
-@group(0) @binding(2) var<storage, read> vp: array<f32>;
-@group(0) @binding(3) var<storage, read> v: array<f32>;
-@group(0) @binding(4) var<storage, read> st: array<u32>;
-@group(0) @binding(5) var<storage, read_write> y: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x; let t = id.y; let hd = id.z; let heads = p.a.y; let kv = p.a.z; let dim = p.a.w;
-  if (i >= dim) { return; }
-  let pos0 = u32(p.b.y); let nk = pos0 + u32(p.b.z); let last = pos0 + (t - st[t]);
-  let row = (t * heads + hd) * nk; let kvh = hd / (heads / kv);
-  var m = -1e30;
-  for (var j = 0u; j <= last; j++) { m = max(m, s[row + j]); }
-  var z = 0.0;
-  for (var j = 0u; j <= last; j++) { z += exp(s[row + j] - m); }
-  var acc = 0.0;
-  for (var j = 0u; j <= last; j++) {
-    var vv = 0.0;
-    if (j < pos0) { vv = vp[j * kv * dim + kvh * dim + i]; } else { vv = v[(st[t] + j - pos0) * kv * dim + kvh * dim + i]; }
-    acc += exp(s[row + j] - m) / z * vv;
-  }
-  y[t * heads * dim + hd * dim + i] = acc;
+  let i = id.y * 4194240u + id.x; if (i >= p.a.x) { return; }
+  let g = a[i]; let u = b[i];
+  y[i] = $expr;
 }"""
   /** y[r] = log-softmax(x[r])[col[r]]: a thread a row; a column of all ones bits: −∞ */
   val logProb: String = head + """

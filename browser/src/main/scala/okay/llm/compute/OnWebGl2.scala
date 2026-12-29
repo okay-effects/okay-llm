@@ -212,22 +212,37 @@ final class OnWebGl2 private (gl: js.Dynamic, val adapter: String, pooled: Long,
   def headNormRope(x: T, w: T, heads: Int, headDim: Int, eps: Float, theta: Float, pos0: Int): T =
     draw(ropeP, empty(x.rows, x.cols), Seq("heads" -> heads, "dim" -> headDim, "pos0" -> pos0), Seq("eps" -> eps, "theta" -> theta),
       Seq("X" -> x.tex, "Wn" -> w.tex))
-  /** the heads in groups of `headsAtOnce`: the scores of a group a texture of n × G × nk (all 16 heads of 400 tokens
-   * were 41 MB a layer, made and dropped nineteen times a forward — a phone's driver freed them late and the tab
-   * died); each group's pass writes its heads' columns of the one output */
-  def attention(q: T, k: T, v: T, heads: Int, kvHeads: Int, headDim: Int, pos0: Int): T =
-    val n = q.rows; val nk = k.rows; val np = (nk + 3) / 4 * 4
-    require(nk == pos0 + n, s"k has $nk rows for $pos0 + $n")
+  /** ATTENTION IN TILES of heads and rows: the scores of `headsAtOnce` heads and as many rows as `scoresAtOnce` bytes
+   * hold, a texture used again by the next tile (all 16 heads of 400 tokens were 41 MB a layer, made and dropped
+   * nineteen times a forward — a phone's driver freed them late and the tab died; at 4000 tokens they were a
+   * gigabyte, past the tallest texture); each tile's pass writes its rows and its heads' columns of the one output */
+  private def inTiles(rows: Int, nk: Int, heads: Int, kvHeads: Int, headDim: Int, pos0: Int, extra: (String, Int)*)(
+      scoresP: js.Dynamic, scoreTextures: Seq[(String, js.Dynamic)])(
+      attendP: js.Dynamic, attendTextures: Seq[(String, js.Dynamic)]): T =
+    val np = (nk + 3) / 4 * 4
     val g = math.max(1, math.min(heads, headsAtOnce))
-    val out = empty(n, heads * headDim)
-    for first <- 0 until heads by g do
-      val gs = math.min(g, heads - first)
-      val ints = Seq("n" -> n, "nk" -> nk, "np" -> np, "heads" -> heads, "kv" -> kvHeads, "dim" -> headDim, "pos0" -> pos0,
-        "hg0" -> first, "G" -> gs)
-      val s = draw(scoresP, empty(n * gs, np), ints, Seq("scale" -> (1.0 / math.sqrt(headDim)).toFloat), Seq("Q" -> q.tex, "K" -> k.tex))
-      draw(attendP, out, ints, Nil, Seq("S" -> s.tex, "V" -> v.tex))
+    val tile = math.max(1L, math.min(rows.toLong, scoresAtOnce / (16L * g * np / 4))).toInt
+    val out = empty(rows, heads * headDim)
+    val texels = heads * headDim / 4
+    for t0 <- 0 until rows by tile; first <- 0 until heads by g do
+      val gs = math.min(g, heads - first); val tn = math.min(tile, rows - t0)
+      val ints = Seq("n" -> rows, "nk" -> nk, "np" -> np, "heads" -> heads, "kv" -> kvHeads, "dim" -> headDim,
+        "pos0" -> pos0, "hg0" -> first, "G" -> gs, "t0" -> t0, "tn" -> tn) ++ extra
+      val s = draw(scoresP, empty(tn * gs, np), ints, Seq("scale" -> (1.0 / math.sqrt(headDim)).toFloat), scoreTextures)
+      // only the lines of the output this tile's rows lie on
+      val from = t0 * texels / WIDTH; val until = ((t0 + tn) * texels + WIDTH - 1) / WIDTH
+      gl.enable(SCISSOR); gl.scissor(0, from, WIDTH, until - from)
+      try draw(attendP, out, ints, Nil, ("S" -> s.tex) +: attendTextures) finally gl.disable(SCISSOR)
       release(s)
     out
+  private val SCISSOR = 0x0C11
+  /** the bytes of a tile's scores: a sixth of the pool they return to (16 MB of the default 96, less on a phone).
+   * Smaller is slower: ten attentions of 1000 rows 244 ms in one tile, 418 ms in tiles of 4 MB */
+  private val scoresAtOnce = math.max(1L << 20, pooled / 6)
+  def attention(q: T, k: T, v: T, heads: Int, kvHeads: Int, headDim: Int, pos0: Int): T =
+    require(k.rows == pos0 + q.rows, s"k has ${k.rows} rows for $pos0 + ${q.rows}")
+    inTiles(q.rows, k.rows, heads, kvHeads, headDim, pos0)(scoresP, Seq("Q" -> q.tex, "K" -> k.tex))(
+      attendP, Seq("V" -> v.tex))
   def add(a: T, b: T): T = draw(addP, empty(a.rows, a.cols), Nil, Nil, Seq("A" -> a.tex, "B" -> b.tex))
   def swiglu(gate: T, up: T): T =
     draw(swigluP, empty(gate.rows, gate.cols), Nil, Nil, Seq("A" -> gate.tex, "B" -> up.tex))
@@ -255,17 +270,9 @@ final class OnWebGl2 private (gl: js.Dynamic, val adapter: String, pooled: Long,
   override def attentionSegments(q: T, kPre: T, vPre: T, k: T, v: T, heads: Int, kvHeads: Int, headDim: Int,
       pos0: Int, starts: Array[Int], rows: Int): T =
     val (st, longest) = rowStarts(starts, rows)
-    val nk = pos0 + longest; val np = (nk + 3) / 4 * 4
-    val g = math.max(1, math.min(heads, headsAtOnce))
-    val out = empty(rows, heads * headDim)
-    for first <- 0 until heads by g do
-      val gs = math.min(g, heads - first)
-      val ints = Seq("n" -> rows, "nk" -> nk, "np" -> np, "heads" -> heads, "kv" -> kvHeads, "dim" -> headDim,
-        "pos0" -> pos0, "hg0" -> first, "G" -> gs)
-      val s = draw(scoresSegP, empty(rows * gs, np), ints, Seq("scale" -> (1.0 / math.sqrt(headDim)).toFloat),
-        Seq("Q" -> q.tex, "KP" -> kPre.tex, "K" -> k.tex, "ST" -> st.tex))
-      draw(attendSegP, out, ints, Nil, Seq("S" -> s.tex, "VP" -> vPre.tex, "V" -> v.tex, "ST" -> st.tex))
-      release(s)
+    val out = inTiles(rows, pos0 + longest, heads, kvHeads, headDim, pos0)(
+      scoresSegP, Seq("Q" -> q.tex, "KP" -> kPre.tex, "K" -> k.tex, "ST" -> st.tex))(
+      attendSegP, Seq("VP" -> vPre.tex, "V" -> v.tex, "ST" -> st.tex))
     release(st); out
   // THE TREE in one pass each (options as a trie): a row's depth, and its ancestors' rows by depth (root first)
   private lazy val ropeTreeP = program(Glsl.headNormRopeTree); private lazy val scoresTreeP = program(Glsl.scoresTree)
@@ -287,17 +294,9 @@ final class OnWebGl2 private (gl: js.Dynamic, val adapter: String, pooled: Long,
     val dmax = paths.map(_.size).max
     val dt = floats(paths.map(_.size - 1))
     val an = floats(paths.flatMap(p => p.toArray ++ Array.fill(dmax - p.size)(0)))
-    val nk = pos0 + dmax; val np = (nk + 3) / 4 * 4
-    val g = math.max(1, math.min(heads, headsAtOnce))
-    val out = empty(rows, heads * headDim)
-    for first <- 0 until heads by g do
-      val gs = math.min(g, heads - first)
-      val ints = Seq("n" -> rows, "nk" -> nk, "np" -> np, "heads" -> heads, "kv" -> kvHeads, "dim" -> headDim,
-        "pos0" -> pos0, "hg0" -> first, "G" -> gs, "dmax" -> dmax)
-      val s = draw(scoresTreeP, empty(rows * gs, np), ints, Seq("scale" -> (1.0 / math.sqrt(headDim)).toFloat),
-        Seq("Q" -> q.tex, "KP" -> kPre.tex, "K" -> k.tex, "D" -> dt.tex, "AN" -> an.tex))
-      draw(attendTreeP, out, ints, Nil, Seq("S" -> s.tex, "VP" -> vPre.tex, "V" -> v.tex, "D" -> dt.tex, "AN" -> an.tex))
-      release(s)
+    val out = inTiles(rows, pos0 + dmax, heads, kvHeads, headDim, pos0, "dmax" -> dmax)(
+      scoresTreeP, Seq("Q" -> q.tex, "KP" -> kPre.tex, "K" -> k.tex, "D" -> dt.tex, "AN" -> an.tex))(
+      attendTreeP, Seq("VP" -> vPre.tex, "V" -> v.tex, "D" -> dt.tex, "AN" -> an.tex))
     release(dt); release(an); out
   // the log-probability on the device: the logits, then a fragment a row (its max, its sum, its column); one texel a
   // row read back, where the vocabulary's logits would be (a phone reads back 600 KB a row else)
@@ -448,6 +447,7 @@ void main() {
   val scores: String = head + """
 uniform sampler2D Q; uniform sampler2D K; uniform int n; uniform int nk; uniform int np; uniform int heads;
 uniform int kv; uniform int dim; uniform float scale; uniform int pos0; uniform int hg0; uniform int G;
+uniform int t0; uniform int tn;
 float score(int t, int hd, int j) {
   if (j > pos0 + t || j >= nk) return -1e30;
   int kvh = hd / (heads / kv); int qb = t * heads * dim / 4 + hd * dim / 4; int kb = j * kv * dim / 4 + kvh * dim / 4;
@@ -457,18 +457,20 @@ float score(int t, int hd, int j) {
 }
 void main() {
   int i = idx(); if (i >= total) discard;
-  int c4 = np / 4; int row = i / c4; int j = (i - row * c4) * 4; int t = row / G; int hd = hg0 + row - t * G;
+  int c4 = np / 4; int row = i / c4; int j = (i - row * c4) * 4;
+  int tr = row / G; int t = t0 + tr; int hd = hg0 + row - tr * G;
   o = vec4(score(t, hd, j), score(t, hd, j + 1), score(t, hd, j + 2), score(t, hd, j + 3));
 }"""
   /** y[t, h, i..i+3] = softmax_j(s[t, h, j]) · v[j, kv(h), i..i+3] */
   val attend: String = head + """
 uniform sampler2D S; uniform sampler2D V; uniform int n; uniform int nk; uniform int np; uniform int heads;
 uniform int kv; uniform int dim; uniform int pos0; uniform int hg0; uniform int G;
+uniform int t0; uniform int tn;
 void main() {
   int i = idx(); if (i >= total) discard;
   int c4 = heads * dim / 4; int t = i / c4; int c = (i - t * c4) * 4; int hd = c / dim; int d = c - hd * dim;
-  if (hd < hg0 || hd >= hg0 + G) discard;
-  int kvh = hd / (heads / kv); int row = (t * G + hd - hg0) * np; int last = pos0 + t;
+  if (hd < hg0 || hd >= hg0 + G || t < t0 || t >= t0 + tn) discard;
+  int kvh = hd / (heads / kv); int row = ((t - t0) * G + hd - hg0) * np; int last = pos0 + t;
   float m = -1e30;
   for (int j = 0; j <= last; j++) m = max(m, tex1(S, row + j));
   float z = 0.0;
@@ -502,6 +504,7 @@ void main() {
 uniform sampler2D Q; uniform sampler2D KP; uniform sampler2D K; uniform sampler2D ST; uniform int n; uniform int nk;
 uniform int np; uniform int heads; uniform int kv; uniform int dim; uniform float scale; uniform int pos0;
 uniform int hg0; uniform int G;
+uniform int t0; uniform int tn;
 float score(int t, int hd, int j) {
   int st = int(tex1(ST, t));
   if (j > pos0 + t - st || j >= nk) return -1e30;
@@ -513,19 +516,21 @@ float score(int t, int hd, int j) {
 }
 void main() {
   int i = idx(); if (i >= total) discard;
-  int c4 = np / 4; int row = i / c4; int j = (i - row * c4) * 4; int t = row / G; int hd = hg0 + row - t * G;
+  int c4 = np / 4; int row = i / c4; int j = (i - row * c4) * 4;
+  int tr = row / G; int t = t0 + tr; int hd = hg0 + row - tr * G;
   o = vec4(score(t, hd, j), score(t, hd, j + 1), score(t, hd, j + 2), score(t, hd, j + 3));
 }"""
   /** packed attention: softmax over the prefix and the row's segment up to itself, their values */
   val attendSegments: String = head + """
 uniform sampler2D S; uniform sampler2D VP; uniform sampler2D V; uniform sampler2D ST; uniform int n; uniform int nk;
 uniform int np; uniform int heads; uniform int kv; uniform int dim; uniform int pos0; uniform int hg0; uniform int G;
+uniform int t0; uniform int tn;
 void main() {
   int i = idx(); if (i >= total) discard;
   int c4 = heads * dim / 4; int t = i / c4; int c = (i - t * c4) * 4; int hd = c / dim; int d = c - hd * dim;
-  if (hd < hg0 || hd >= hg0 + G) discard;
+  if (hd < hg0 || hd >= hg0 + G || t < t0 || t >= t0 + tn) discard;
   int st = int(tex1(ST, t));
-  int kvh = hd / (heads / kv); int row = (t * G + hd - hg0) * np; int last = pos0 + t - st;
+  int kvh = hd / (heads / kv); int row = ((t - t0) * G + hd - hg0) * np; int last = pos0 + t - st;
   float m = -1e30;
   for (int j = 0; j <= last; j++) m = max(m, tex1(S, row + j));
   float z = 0.0;
@@ -562,7 +567,8 @@ void main() {
   val scoresTree: String = head + """
 uniform sampler2D Q; uniform sampler2D KP; uniform sampler2D K; uniform sampler2D D; uniform sampler2D AN;
 uniform int n; uniform int nk; uniform int np; uniform int heads; uniform int kv; uniform int dim; uniform float scale;
-uniform int pos0; uniform int hg0; uniform int G; uniform int dmax;
+uniform int pos0; uniform int hg0; uniform int G;
+uniform int t0; uniform int tn; uniform int dmax;
 float score(int t, int hd, int j) {
   int dp = int(tex1(D, t));
   if (j > pos0 + dp || j >= nk) return -1e30;
@@ -575,18 +581,20 @@ float score(int t, int hd, int j) {
 }
 void main() {
   int i = idx(); if (i >= total) discard;
-  int c4 = np / 4; int row = i / c4; int j = (i - row * c4) * 4; int t = row / G; int hd = hg0 + row - t * G;
+  int c4 = np / 4; int row = i / c4; int j = (i - row * c4) * 4;
+  int tr = row / G; int t = t0 + tr; int hd = hg0 + row - tr * G;
   o = vec4(score(t, hd, j), score(t, hd, j + 1), score(t, hd, j + 2), score(t, hd, j + 3));
 }"""
   val attendTree: String = head + """
 uniform sampler2D S; uniform sampler2D VP; uniform sampler2D V; uniform sampler2D D; uniform sampler2D AN;
 uniform int n; uniform int nk; uniform int np; uniform int heads; uniform int kv; uniform int dim; uniform int pos0;
-uniform int hg0; uniform int G; uniform int dmax;
+uniform int hg0; uniform int G;
+uniform int t0; uniform int tn; uniform int dmax;
 void main() {
   int i = idx(); if (i >= total) discard;
   int c4 = heads * dim / 4; int t = i / c4; int c = (i - t * c4) * 4; int hd = c / dim; int d = c - hd * dim;
-  if (hd < hg0 || hd >= hg0 + G) discard;
-  int kvh = hd / (heads / kv); int row = (t * G + hd - hg0) * np; int last = pos0 + int(tex1(D, t));
+  if (hd < hg0 || hd >= hg0 + G || t < t0 || t >= t0 + tn) discard;
+  int kvh = hd / (heads / kv); int row = ((t - t0) * G + hd - hg0) * np; int last = pos0 + int(tex1(D, t));
   float m = -1e30;
   for (int j = 0; j <= last; j++) m = max(m, tex1(S, row + j));
   float z = 0.0;
