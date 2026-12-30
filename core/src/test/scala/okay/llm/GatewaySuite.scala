@@ -135,6 +135,14 @@ class GatewaySuite extends munit.FunSuite:
     assertEquals(OpenAi.ask(Json.fromText("""{"messages": [], "presence_penalty": 1.5}""")).sampling,
       Sampling(presencePenalty = Some(1.5)))
 
+  test("a message's pictures kept with its texts, in order; a message of texts alone is one text"):
+    val a = OpenAi.ask(Json.fromText("""{"messages": [{"role": "user", "content": [
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+      {"type": "text", "text": "What is drawn?"}]},
+      {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]}"""))
+    assertEquals(a.messages(0)("content").list.map(_("type").string), Vector("image_url", "text"))
+    assertEquals(a.messages(1)("content").string, "ab")
+
   test("the model a request names, for a backend of several"):
     assertEquals(Anthropic.ask(Json.fromText("""{"model": "a/b", "messages": []}""")).model, Some("a/b"))
     assertEquals(OpenAi.ask(Json.fromText("""{"messages": []}""")).model, None)

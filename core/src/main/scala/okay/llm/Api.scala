@@ -83,6 +83,13 @@ private def text(c: Json): String = c match
   case Json.Null => ""
   case other => other.render
 
+/** content as text — or, when it has PICTURES (`image_url` / `image` parts), its parts as they are, the texts and the
+ * pictures in their order: a model that sees reads them, one that does not reads `text` of it */
+private def seen(c: Json): Json = c match
+  case Json.Arr(parts) if parts.exists(p => p.field("type").exists(t => t == js("image_url") || t == js("image"))) =>
+    Json.Arr(parts.filter(p => p.field("type").exists(t => t == js("text") || t == js("image_url") || t == js("image"))))
+  case other => js(text(other))
+
 private def js(s: String): Json = Json.Str(s)
 private def jn(n: Long): Json = Json.num(n)
 
@@ -92,7 +99,7 @@ object OpenAi:
     val messages = body("messages").list.map { m =>
       val fields = Vector.newBuilder[(String, Json)]
       fields += "role" -> m("role")
-      fields += "content" -> js(text(m("content")))
+      fields += "content" -> seen(m("content"))
       m.field("tool_calls").foreach(calls => fields += "tool_calls" -> Json.Arr(calls.list.map { c =>
         val f = c("function")
         val args = f("arguments") match
