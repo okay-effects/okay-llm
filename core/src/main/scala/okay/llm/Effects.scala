@@ -109,17 +109,24 @@ object Llm:
   def finish[R[_]](gen: Gen)(using In[Llm, R]): Finished ! R = perform[Llm](Finish(gen))
 
   /** `n` generations of one ask, STARTED TOGETHER (a backend that batches steps them side by side, and the prompt is
-   * read once where it can share), then each to its end */
+   * read once where it can share), then a piece of each in turn to their ends; the answers in the order started */
   def completeMany[R[_]](ask: Ask, n: Int)(using In[Llm, R]): Vector[Finished] ! R =
     def start1(left: Int, acc: Vector[Gen]): Vector[Gen] ! R =
       if left == 0 then pure(acc) else start(ask).flatMap(g => start1(left - 1, acc :+ g))
-    def drain(gs: Vector[Gen], acc: Vector[Finished]): Vector[Finished] ! R =
-      gs.headOption match
-        case None => pure(acc)
-        case Some(g) =>
-          loop[Unit, Unit, R](())(_ => next(g).map(p => if p.isDefined then Left(()) else Right(())))
-            .flatMap(_ => finish(g)).flatMap(f => drain(gs.tail, acc :+ f))
-    start1(n, Vector.empty).flatMap(gs => drain(gs, Vector.empty))
+    // a piece of each in turn: a backend that steps several generations at once (okay-mlx's batch) writes them
+    // together - one after another the last of them waited for all the others. One at its end is finished at once
+    def rounds(going: Vector[(Gen, Int)], done: Map[Int, Finished]): Vector[Finished] ! R =
+      if going.isEmpty then pure(Vector.tabulate(n)(done))
+      else round(going, Vector.empty, done).flatMap(rounds(_, _))
+    def round(left: Vector[(Gen, Int)], kept: Vector[(Gen, Int)],
+        done: Map[Int, Finished]): (Vector[(Gen, Int)], Map[Int, Finished]) ! R =
+      left.headOption match
+        case None => pure((kept, done))
+        case Some((g, i)) =>
+          next(g).flatMap(p =>
+            if p.isDefined then round(left.tail, kept :+ (g, i), done)
+            else finish(g).flatMap(f => round(left.tail, kept, done.updated(i, f))))
+    start1(n, Vector.empty).flatMap(gs => rounds(gs.zipWithIndex, Map.empty))
 
   /** a generation to its end */
   def complete[R[_]](ask: Ask)(using In[Llm, R]): Finished ! R =
